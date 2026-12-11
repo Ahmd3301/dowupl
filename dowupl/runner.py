@@ -249,6 +249,17 @@ def split_file(path: str, parts: List[Dict[str, float]], out_dir: str, ffmpeg: s
         subprocess.run(cmd, check=False, capture_output=True, text=True)
         if os.path.exists(out) and os.path.getsize(out) > 0:
             made.append(out)
+            probe = _ffprobe(out, ffmpeg)
+            print(
+                "part {}: {} bytes, {:.1f}s, {} {}x{}".format(
+                    part["index"],
+                    os.path.getsize(out),
+                    probe.get("duration_s") or 0,
+                    (probe.get("video") or {}).get("codec"),
+                    (probe.get("video") or {}).get("width"),
+                    (probe.get("video") or {}).get("height"),
+                )
+            )
     return made
 
 
