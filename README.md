@@ -270,3 +270,11 @@ challenge, Doodstream and Mixdrop answer 200 with no manifest, Streamtape 404s.
 
 `backups/dowupl-worker-2026-12-12.js` is the verbatim bundle the `dowupl` Worker was
 serving on 2026-12-12 (version 26), with the restore commands in `backups/README.md`.
+
+## The edge engine (Workers only, no Actions)
+
+`edge/` holds a second implementation of the whole flow that runs entirely in Cloudflare
+Workers, deployed as `dowupl-edge` + `dowupl-edge-1..3` and **not** wired to the live
+webhook. `edge/README.md` has the design, the measured numbers and the limits (a part is
+44 whole HLS segments, ~17-23MB, because of the free plan's 50-subrequest cap, so a 342MB
+episode arrives as 20 files).
