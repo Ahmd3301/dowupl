@@ -1,0 +1,139 @@
+# dowupl
+
+Python port of the Vplyr Android extractors, laid out so the five sites become
+yt-dlp extractor plugins. This round ships the shared HTTP and Cloudflare layers,
+**Krmzy** end to end (resolved, downloaded and exposed as a yt-dlp plugin),
+**TopCinema** as far as its embed hosts allow, and **Majed Koora** up to the
+stream. The table below says exactly what was measured.
+
+## Status (measured 11 Dec 2026)
+
+Numbers below come from live runs of this code, not from the Kotlin and not from assumptions.
+
+| Platform | Site layer | Stream | Download | Verdict |
+| --- | --- | --- | --- | --- |
+| Krmzy | works | works | works | the only platform verified end to end |
+| Majed Koora | works | not observed yet | not run | the API only exposes `watch_url` once a match kicks off |
+| TopCinema | works | blocked | not run | 5 servers resolve to iframes; 2 embeds answer 403 Cloudflare, 3 return no manifest |
+| FaselHD (`faselhd.cc`) | blocked | n/a | n/a | every content path answers 403 `cf-mitigated: challenge`; Playwright never gets a `cf_clearance` cookie |
+| `fasselhd.com` | dead | n/a | n/a | a different site: single-page shell over a JSON API whose upstream panel returns 404 |
+| EgyDead | blocked | n/a | n/a | all 8 known hosts answer 403 challenge from this egress |
+
+**Krmzy.** Episode `حيث تشرق الشمس الحلقة 12`, duration 8718.367s. Four servers: Arab HD and Turk resolve; `express` is a bare token and ok.ru returns no manifest, both reported as named errors. Arab HD exposes 4 variants (360p 327147 bps, 480p 547119, 720p 1280454, 1080p 3525228), Turk 2 (360p, 480p). Downloads verified with ffprobe: 720p 120s = 23,833,278 B, h264 1280x720, aac stereo, 120.033s; 360p 600s = 28,552,485 B, h264 640x360, aac mono, 600.033s. `python -m yt_dlp -F` lists all four with size estimates.
+
+**Majed Koora.** Host `majed-koora.site`, `/api/matches` works with the Riyadh-date fix. `resolve` fails honestly before kickoff ("no stream yet, state=upcoming") because the API leaves `watch_url` empty until a match goes live. The stream path is therefore unverified.
+
+**TopCinema.** `topcinema.io` answers 403 challenge; `topcinema.cam` chains through two hosts to `topcineema.com`. Series, seasons, episodes, the five servers and the `Server.php` POST all work. The embeds do not: VideoTube (`down.vidtube.one`) and UpDown (`updown.cam`) answer 403 with a Cloudflare challenge, Doodstream and Mixdrop answer 200 with no manifest, Streamtape answers 404.
+
+**FaselHD.** `www.faselhd.cc` serves the `faselhd_2020` theme at `/` and 403 challenges every content path. Both headless-shell and full Chromium Playwright sessions finished with zero cookies after 30s.
+
+**EgyDead.** Eight hosts tried (`tv11.egydead.live`, `egy-dead.name`, `egydead.cam/.plus/.one/.meme/.live`, `www.egydead.live`), all 403 challenge. No open host was found on Telegram either.
+
+**Not built yet:** the Cloudflare Worker, the Telegram bot, the Actions workflow. **Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
+
+## Layout
+
+```
+dowupl/
+  net.py            HTTP session (curl_cffi, Chrome impersonation), per-host cookie jar,
+                    manual redirects, CloudflareGate port with the 2000-byte floor,
+                    Fetcher with a working host-keyed browser-mode latch
+  cf.py             Playwright fallback: one solve per host per run, cookies exported
+                    back into the jar; load_page / watch_page (button click) / in-page JSON
+  resolver.py       seed domains -> canonical host, validated by the platform's own API,
+                    TTL cache, parking-page detection, Telegram fallback hook
+  majed.py          Majed Koora: matches -> watch-card -> player token -> stream.php -> AES-256-GCM
+  probe.py          playability: master -> variant -> first segment -> ffprobe
+  cli.py            hosts / matches / resolve / probe / selftest
+yt_dlp_plugins/
+  extractor/majed.py   yt-dlp adapter (IE_NAME "majed")
+```
+
+## Run
+
+```bash
+cd /downloads/dowupl
+export PYTHONPATH=/downloads/dowupl
+
+python -m dowupl.cli selftest          # 20 offline checks of the ported logic
+python -m dowupl.cli hosts --force     # resolve the live host (majed-koora.site)
+python -m dowupl.cli matches           # today's schedule (Asia/Riyadh)
+python -m dowupl.cli resolve <id> --probe --trace
+
+python -m yt_dlp -F "https://majed-koora.site/match/<id>"     # plugin path
+```
+
+`--json` on any command emits machine-readable output.
+
+## FaselHD (second platform, gate-blocked)
+
+`dowupl/faselhd.py` ports the whole extractor: page -> name/seasons/episode links,
+episode page -> player iframe URLs, player page -> the obfuscated decoder -> m3u8.
+The decoder runs through `cf.BrowserSolver.execute_decoder` (Playwright) rather
+than a Node subprocess, because this platform needs the browser anyway and the
+Kotlin's `__scope` fakes map one-for-one onto a page.evaluate scope.
+
+Commands:
+
+```bash
+python -m dowupl.cli faselhd-hosts                 # theme check + content-gate probe
+python -m dowupl.cli faselhd-parsers               # 9 offline selector checks
+python -m dowupl.cli faselhd-decoder               # synthetic decoder through Chromium
+python -m dowupl.cli faselhd-describe https://www.faselhd.cc/
+python -m dowupl.cli faselhd-resolve <episode url> # raises ChallengeNeeded from here
+```
+
+Measured on 2026-12-11 from this sandbox: `https://www.faselhd.cc/` answers 200 and
+is the `faselhd_2020` WordPress theme, but every content path (`/movies/`,
+`/series/`, `/main`, `/most_recent`, `/anime`, `/asian-series`, `/dubbed-movies`)
+answers 403 with `cf-mitigated: challenge` and a Turnstile widget. Playwright
+(headless shell and full Chromium) never obtains a single cookie for those paths,
+so the extractor cannot pass the gate from a datacenter IP. `fasselhd.com` serves
+full content but is a different site with a different template, so it is rejected
+by the theme validator rather than silently used.
+
+`DOWUPL_SOLVE_BUDGET_S` (default 300) caps the browser solve attempt, which is how
+the tests keep a challenge failure under a minute.
+
+## Krmzy (third platform, fully working)
+
+`dowupl/krmzy.py` ports `KrmzyExtractor.kt` and downloads for real.
+
+```bash
+python -m dowupl.cli krmzy-servers  <episode url>
+python -m dowupl.cli krmzy-resolve  <episode url> --server "Arab HD"
+python -m dowupl.cli krmzy-download <episode url> --server "Arab HD" --height 720 --seconds 120 \
+       --out out/clip.mp4 --ffmpeg /opt/instinct/media/bin/ffmpeg
+python -m yt_dlp -F "<episode url>"        # formats for the quality buttons
+```
+
+`KrmzySession` never sends `Accept-Language`: it is built without curl_cffi's
+browser impersonation (which injects `Accept-Language: en-US,en;q=0.9` and a
+macOS UA) and every request runs through a guard that raises
+`AcceptLanguageLeak` if the header appears. The UA is desktop Chrome 126.
+
+Named failures instead of silent nulls: `ServerNotFound` (a requested label or
+index that does not exist), `MailRuTokenOnly` (an `express` id that is a bare
+token, so the Kotlin's id-as-URL rule cannot build anything), `NoManifest`
+(ok.ru answers 200 with no `hlsManifestUrl`), `EmbedUnreachable`, `ServerUnsupported`.
+
+Measured 2026-12-11 on `krmzy.org/episode/حيث-تشرق-الشمس-الحلقة-12/`:
+servers Arab HD, Turk, MailRu, OK. Arab HD resolves to a 4-variant master
+(360/480/720/1080p); Turk to 2 (360/480p); duration 8718s. Downloads verified with
+ffprobe: 720p 120s = 23.8MB, 360p 600s = 28.6MB.
+
+## TopCinema (site-side only)
+
+`dowupl/topcinema.py` ports the site flow: host resolution (`topcinema.io` is now
+challenged, `topcinema.cam` chains to `topcineema.com`), seasons, episodes, the
+watch page, the five servers and the `Server.php` POST that returns the chosen
+server's iframe.
+
+```bash
+python -m dowupl.cli tc-series  <series url>
+python -m dowupl.cli tc-servers <episode url>
+```
+
+`tc-servers` stops at the iframe and probes each embed host, because that is
+where this IP is blocked: VideoTube and UpDown answer 403 with a Cloudflare
+challenge, Doodstream and Mixdrop answer 200 with no manifest, Streamtape 404s.
