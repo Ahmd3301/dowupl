@@ -125,10 +125,11 @@ jobs:
           python-version: "3.12"
       - name: install
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          command -v jq >/dev/null || sudo apt-get install -y -qq jq
           python -m pip install -q --upgrade pip
           python -m pip install -q -e .
+          ffmpeg -version | head -1
       - name: mask inputs
         run: |
           echo "::add-mask::${{ github.event.client_payload.url }}"
