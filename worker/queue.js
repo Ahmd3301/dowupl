@@ -42,7 +42,7 @@ function bar(pct) {
   return "\u2593".repeat(filled) + "\u2591".repeat(10 - filled);
 }
 
-const RANK = { queued: 0, probing: 1, ready: 2, downloading: 3, uploading: 4, done: 5, failed: 5 };
+const RANK = { queued: 0, probing: 1, ready: 2, series: 2, downloading: 3, uploading: 4, done: 5, failed: 5 };
 const TERMINAL = new Set(["done", "failed"]);
 const MAX_ATTEMPTS = 3;
 const RETRY_AFTER_MS = 120000;
