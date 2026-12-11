@@ -118,7 +118,9 @@ export class JobQueue {
     const now = Date.now();
     for (const id of data.order) {
       const job = data.jobs[id];
-      if (!job || TERMINAL.has(job.state)) continue;
+      // "series" is a menu the user is browsing, not work in flight: it must
+      // not hold the queue behind it.
+      if (!job || TERMINAL.has(job.state) || job.state === "series") continue;
       // A job that has not moved in 15 minutes must not block the user forever.
       if (job.updated && now - job.updated > 15 * 60 * 1000) {
         job.state = "failed";
