@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
@@ -249,49 +250,107 @@ def upload(
     base_url: str = "http://127.0.0.1:8081",
     interval_s: int = 5,
 ) -> List[Dict[str, Any]]:
+    """Stream each part as multipart with a byte counter.
+
+    curl -s hides its progress meter, and a plain file body gives no counter
+    either, so the body is built as a readable stream that counts the bytes it
+    hands to the socket. That count is what drives the 5-second edit.
+    """
+    import http.client
+    import uuid
+
     results = []
     total = len(parts)
+    parsed = urllib.parse.urlparse(base_url)
+    host, port = parsed.hostname or "127.0.0.1", parsed.port or 8081
+
     for i, path in enumerate(parts, start=1):
         caption = title if total == 1 else f"{title} — جزء {i} من {total}"
-        cmd = [
-            "curl", "-s", "--max-time", "1800", "--progress-bar",
-            "-F", f"chat_id={chat_id}",
-            "-F", f"video=@{path}",
-            "-F", f"caption={caption}",
-            "-F", "supports_streaming=true",
-            f"{base_url}/bot{token}/sendVideo",
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        last_post = 0.0
-        # curl writes the progress meter to stderr; read it for a percentage.
-        buf = ""
-        while True:
-            chunk = proc.stderr.read(1)
-            if not chunk:
-                break
-            buf += chunk
-            if chunk in "\r\n":
-                m = re.search(r"(\d{1,3}(?:\.\d)?)%", buf)
-                if m:
-                    pct = float(m.group(1))
+        boundary = "----dowupl" + uuid.uuid4().hex
+        size = os.path.getsize(path)
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n'
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n'
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="video"; filename="part.mp4"\r\n'
+            f"Content-Type: video/mp4\r\n\r\n"
+        ).encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+
+        state = {"sent": 0, "last_post": 0.0}
+
+        class Body:
+            def __init__(self) -> None:
+                self.f = open(path, "rb")
+                self.stage = 0
+
+            def read(self, n: int = 65536) -> bytes:
+                if self.stage == 0:
+                    self.stage = 1
+                    state["sent"] += len(head)
+                    return head
+                chunk = self.f.read(n)
+                if chunk:
+                    state["sent"] += len(chunk)
                     now = time.time()
-                    if now - last_post >= interval_s:
-                        last_post = now
-                        reporter.progress("uploading", (i - 1) * 100 / total + pct / total)
-                buf = ""
-        out = proc.stdout.read()
-        proc.wait(timeout=60)
+                    if now - state["last_post"] >= interval_s:
+                        state["last_post"] = now
+                        pct = (i - 1) * 100 / total + (len(chunk) and 0) + (size and 0)
+                        done = min(1.0, (state["sent"] - len(head)) / size) if size else 0
+                        reporter.progress("uploading", ((i - 1) + done) * 100 / total, size=size)
+                    return chunk
+                if self.stage == 1:
+                    self.stage = 2
+                    return tail
+                return b""
+
+            def close(self) -> None:
+                self.f.close()
+
+        body = Body()
+        conn = http.client.HTTPConnection(host, port, timeout=1800)
         try:
-            res = json.loads(out or "{}")
+            conn.putrequest("POST", f"/bot{token}/sendVideo")
+            conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            conn.putheader("Content-Length", str(len(head) + size + len(tail)))
+            conn.putheader("User-Agent", "dowupl-runner/1.0")
+            conn.endheaders()
+            while True:
+                chunk = body.read(262144)
+                if not chunk:
+                    break
+                conn.send(chunk)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "replace")
+            status = resp.status
+        except Exception as exc:  # noqa: BLE001
+            results.append({"part": i, "ok": False, "error": f"{type(exc).__name__}: {exc}", "bytes": size})
+            body.close()
+            conn.close()
+            break
+        finally:
+            try:
+                body.close()
+                conn.close()
+            except Exception:
+                pass
+
+        try:
+            res = json.loads(raw or "{}")
         except Exception:
             res = {}
         results.append(
             {
                 "part": i,
                 "ok": bool(res.get("ok")),
+                "http_status": status,
                 "message_id": (res.get("result") or {}).get("message_id"),
                 "error": res.get("description"),
-                "bytes": os.path.getsize(path),
+                "bytes": size,
             }
         )
         if not res.get("ok"):
