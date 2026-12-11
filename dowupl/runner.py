@@ -395,11 +395,17 @@ def upload(
             res = json.loads(raw or "{}")
         except Exception:
             res = {}
+        media = (res.get("result") or {}).get("video") or (res.get("result") or {}).get("audio") or {}
         results.append(
             {
                 "part": i,
                 "ok": bool(res.get("ok")),
                 "http_status": status,
+                "tg_duration": media.get("duration"),
+                "tg_width": media.get("width"),
+                "tg_height": media.get("height"),
+                "tg_thumb": bool(media.get("thumbnail") or media.get("thumb")),
+                "tg_file_size": media.get("file_size"),
                 "message_id": (res.get("result") or {}).get("message_id"),
                 "error": res.get("description"),
                 "bytes": size,
