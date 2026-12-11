@@ -113,7 +113,9 @@ def download(
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         last_post = 0.0
         total_size = 0
-        speed = ""
+        prev_size = 0
+        prev_t = started
+        speed_bps = None
         while True:
             line = proc.stdout.readline()
             if not line:
@@ -125,7 +127,7 @@ def download(
                 except ValueError:
                     pass
             elif line.startswith("speed="):
-                speed = line.split("=", 1)[1]
+                pass  # ffmpeg reports a multiplier here, not bytes; speed is measured below
             elif line.startswith("out_time_us=") and duration:
                 try:
                     done = int(line.split("=", 1)[1]) / 1_000_000
@@ -135,12 +137,16 @@ def download(
                 now = time.time()
                 if now - last_post >= interval_s:
                     last_post = now
+                    dt = max(1e-6, now - prev_t)
+                    if total_size and prev_size:
+                        speed_bps = int((total_size - prev_size) / dt)
+                    prev_size, prev_t = total_size or prev_size, now
                     eta = int((duration - done) / max(1e-9, (done / max(1e-9, now - started)))) if done else None
                     reporter.progress(
                         "downloading",
                         pct,
                         size=total_size,
-                        speed=_speed_bps(speed),
+                        speed=speed_bps,
                         eta=eta,
                     )
         proc.wait(timeout=60)
