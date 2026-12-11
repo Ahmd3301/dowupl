@@ -162,3 +162,79 @@ def fetch(
                   "channels": audio.get("channels")},
         "stderr_tail": result.get("stderr_tail"),
     }
+
+
+# ---------------------------------------------------------------- probe
+def _og_image(html: str) -> Optional[str]:
+    for pat in (
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image',
+        r'<img[^>]+class=["\'][^"\']*poster[^"\']*["\'][^>]+src=["\']([^"\']+)',
+    ):
+        m = re.search(pat, html, re.I)
+        if m:
+            return m.group(1)
+    return None
+
+
+def probe(url: str) -> Dict[str, Any]:
+    """What the bot needs to render the quality buttons: title, duration, poster, formats."""
+    platform = platform_for(url)
+    if platform != "krmzy":
+        raise NotSupported(
+            f"{platform}: no probe path is wired up yet (see README status)"
+        )
+
+    session = KrmzySession()
+    try:
+        ext = Krmzy(session)
+        resolved = ext.resolve(url)
+        variants = resolved.variants
+        if not variants:
+            raise FetchError("the master playlist listed no variants")
+
+        title = None
+        thumb = None
+        try:
+            title = ext.series_name(url)
+            code, html = session.get(url, referer="https://krmzy.org/")
+            if code == 200:
+                thumb = _og_image(html)
+        except Exception:
+            pass
+
+        duration = resolved.duration
+        if not duration and variants:
+            # A master playlist carries no EXTINF; the media playlist does.
+            try:
+                duration = ext.variant_duration(variants[0].url, resolved.server.referer)
+            except Exception:
+                duration = None
+        formats = []
+        for v in variants:
+            bps = v.bandwidth or 0
+            size = int(bps / 8 * duration) if (bps and duration) else None
+            formats.append(
+                {
+                    "height": v.height,
+                    "ext": "mp4",
+                    "tbr": round(bps / 1000) if bps else None,
+                    "size": size,
+                    "url": v.url,
+                }
+            )
+        formats.sort(key=lambda f: f["height"] or 0)
+    except KrmzyError as exc:
+        raise FetchError(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        session.close()
+
+    return {
+        "ok": True,
+        "platform": platform,
+        "title": title,
+        "duration_s": duration,
+        "thumbnail": thumb,
+        "server": resolved.server.label,
+        "formats": formats,
+    }

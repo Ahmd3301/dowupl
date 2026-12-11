@@ -426,8 +426,15 @@ class Krmzy:
         if chosen is None:
             chosen = servers[0]
         master = self.resolve_embed(chosen)
-        variants, _ = self._master_variants(master, chosen)
-        return Resolved(master=master, referer=chosen.referer, server=chosen, variants=variants, trace=list(self.trace))
+        variants, duration = self._master_variants(master, chosen)
+        return Resolved(
+            master=master,
+            referer=chosen.referer,
+            server=chosen,
+            variants=variants,
+            duration=duration or None,
+            trace=list(self.trace),
+        )
 
     def resolve_embed(self, s: ServerEntry) -> str:
         family = s.family

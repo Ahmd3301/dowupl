@@ -1,38 +1,36 @@
-name: fetch
+name: dowupl
 
-# One job per request, nothing always-on. The Worker dispatches this when a user
-# sends a link and the job ends when the file is delivered. Keep it that way: a
-# chained, scheduled or matrix design multiplies usage, and this repo is public.
+# One job per request, nothing always-on. The Worker dispatches repository_dispatch
+# when a user sends a link; the job probes it and posts the result back so the
+# Worker can render the quality buttons. Delivery is not wired yet.
 #
-# Logs in a public repo are world-readable, so nothing here may print a URL the
-# user sent, a cookie, or a token. Inputs are masked, the extractor's JSON stays
-# in a file, and only progress numbers reach stdout.
+# This repo is public, so logs are world-readable: nothing here prints a URL the
+# user sent, a stream URL, a cookie or a token. Inputs are masked, results stay in
+# files, and stdout carries progress numbers only.
 
 on:
+  repository_dispatch:
+    types: [dowupl_probe]
   workflow_dispatch:
     inputs:
       url:
         description: "episode URL"
         required: true
-      quality:
-        description: "best | 1080 | 720 | 480 | 360 | audio"
-        required: true
-        default: "720"
-      chat_id:
-        description: "Telegram chat to deliver to"
-        required: true
 
 concurrency:
-  group: fetch-${{ github.event.inputs.chat_id }}
+  group: dowupl-${{ github.event.client_payload.job_id || github.run_id }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
+env:
+  WORKER_URL: https://dowupl.ahmedbin3301.workers.dev
+
 jobs:
-  fetch:
+  probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -42,35 +40,54 @@ jobs:
 
       - name: install
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
           python -m pip install -q --upgrade pip
           python -m pip install -q -e .
 
       - name: mask inputs
-        # The URL and chat id are inputs, not secrets, so GitHub will not mask
-        # them on its own. Masking them here stops any accidental echo below.
         run: |
-          echo "::add-mask::${{ github.event.inputs.url }}"
-          echo "::add-mask::${{ github.event.inputs.chat_id }}"
+          echo "::add-mask::${{ github.event.client_payload.url }}"
+          echo "::add-mask::${{ github.event.client_payload.job_id }}"
 
-      - name: fetch
+      - name: probe
         env:
-          URL: ${{ github.event.inputs.url }}
-          QUALITY: ${{ github.event.inputs.quality }}
+          URL: ${{ github.event.client_payload.url }}
         run: |
           set -euo pipefail
-          python -m dowupl.cli fetch --url "$URL" --quality "$QUALITY" \
-            --out-dir /tmp/dowupl --ffmpeg ffmpeg --json > /tmp/result.json || true
-          # The result JSON carries the resolved stream URL, so it is summarised
-          # here rather than printed. Numbers only.
-          jq -c '{ok, platform, quality, bytes, duration_s, elapsed_s}' /tmp/result.json || true
-          test "$(jq -r '.ok // false' /tmp/result.json)" = "true"
+          python -m dowupl.cli probe-job "$URL" > /tmp/probe.json || echo '{"ok":false}' > /tmp/probe.json
+          jq -c '{ok, platform, title, duration_s, formats: (.formats | length)}' /tmp/probe.json
 
-      - name: deliver
-        # Not wired yet: tdlight is not proven inside Actions. When it is, the
-        # bot token and the api credentials come from repository secrets, and
-        # this step must not echo them either.
+      - name: post back
+        env:
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
         run: |
-          echo "delivery step pending the tdlight spike"
-          ls -l /tmp/dowupl || true
+          set -euo pipefail
+          OK=$(jq -r '.ok' /tmp/probe.json)
+          if [ "$OK" != "true" ]; then
+            BODY=$(jq -nc --arg j "$JOB_ID" --arg c "$CHAT_ID" '{job_id:$j,user_id:($c|tonumber),state:"failed"}')
+          else
+            BODY=$(jq -c --arg j "$JOB_ID" --arg c "$CHAT_ID" '
+              def human:
+                if . >= 1073741824 then ((. / 1073741824 * 100 | round) / 100 | tostring) + "GB"
+                elif . >= 1048576 then ((. / 1048576 | round) | tostring) + "MB"
+                else ((. / 1024 | round) | tostring) + "KB" end;
+              {
+                job_id: $j,
+                user_id: ($c | tonumber),
+                state: "ready",
+                patch: {
+                  title: .title,
+                  duration_s: .duration_s,
+                  thumbnail: .thumbnail,
+                  formats: (.formats | map({height, size, tbr, label: ((.height | tostring) + "p · " + ((.size // 0) | human))}))
+                }
+              }' /tmp/probe.json)
+          fi
+          code=$(curl -s -o /tmp/post.out -w '%{http_code}' -X POST "$WORKER_URL/action" \
+            -H "x-dowupl-action-secret: $ACTION_SECRET" \
+            -H 'content-type: application/json' \
+            --data "$BODY")
+          echo "post status $code"
+          cat /tmp/post.out
+          test "$code" = "200"

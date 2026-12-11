@@ -224,6 +224,19 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 3
 
 
+def cmd_probe_job(args: argparse.Namespace) -> int:
+    from .fetch import FetchError, probe
+
+    try:
+        result = probe(args.url)
+    except FetchError as exc:
+        payload = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+        print(json.dumps(payload, ensure_ascii=False))
+        return 2
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def cmd_selftest(args: argparse.Namespace) -> int:
     """Offline checks of the logic that was ported, including the sharp edges."""
     results: List[Dict[str, Any]] = []
@@ -336,6 +349,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-ffprobe", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_probe)
+
+    sp = sub.add_parser("probe-job", help="probe a link for the bot: title, duration, poster, formats")
+    sp.add_argument("url")
+    sp.set_defaults(func=cmd_probe_job)
 
     sp = sub.add_parser("fetch", help="one command: URL + quality -> a finished file")
     sp.add_argument("url")
