@@ -262,8 +262,9 @@ def cmd_series_job(args: argparse.Namespace) -> int:
 
 def cmd_download_job(args: argparse.Namespace) -> int:
     import os
+    import time
 
-    from .runner import Reporter, download, plan_parts, split_file, upload
+    from .runner import Reporter, download, make_thumb, plan_parts, split_file, upload
 
     job_id = os.environ.get("JOB_ID", "")
     user_id = os.environ.get("USER_ID", "")
@@ -298,7 +299,25 @@ def cmd_download_job(args: argparse.Namespace) -> int:
         print("split produced no parts", file=sys.stderr)
         return 2
 
-    results = upload(files, chat_id, result["title"], token, reporter, base_url=args.td)
+    probe = result.get("ffprobe") or {}
+    meta = {
+        "duration": probe.get("duration_s") or result.get("duration_s"),
+        "width": (probe.get("video") or {}).get("width"),
+        "height": (probe.get("video") or {}).get("height"),
+    }
+    thumbs = [make_thumb(f, meta.get("duration") or 0, args.out_dir, args.ffmpeg) for f in files]
+    started = time.time()
+    results = upload(
+        files, chat_id, result["title"], token, reporter,
+        base_url=args.td, meta=meta, thumbs=thumbs,
+        audio_only=(args.quality or "").lower() == "audio",
+    )
+    upload_s = time.time() - started
+    sent_bytes = sum(r["bytes"] for r in results if r.get("ok"))
+    print(json.dumps({
+        "upload_seconds": round(upload_s, 1),
+        "upload_mb_s": round(sent_bytes / upload_s / 1048576, 2) if upload_s else None,
+    }))
     ok = all(r["ok"] for r in results)
     if ok:
         reporter.post("done", {"bytes": result["bytes"], "parts": len(results)})

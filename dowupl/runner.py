@@ -211,6 +211,18 @@ def _ffprobe(path: str, ffmpeg: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- split
+def make_thumb(path: str, duration: float, out_dir: str, ffmpeg: str) -> Optional[str]:
+    """A frame at ~10% of the duration, 320px wide, JPEG under 200KB."""
+    at = max(1.0, (duration or 0) * 0.10)
+    out = os.path.join(out_dir, os.path.splitext(os.path.basename(path))[0] + "-thumb.jpg")
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-ss", f"{at:.1f}", "-i", path,
+           "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "6", out]
+    subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if os.path.exists(out) and 0 < os.path.getsize(out) <= 200 * 1024:
+        return out
+    return None
+
+
 def plan_parts(size: int, duration: float) -> List[Dict[str, float]]:
     """Split by time, not bytes: each part must be independently playable."""
     if size <= UPLOAD_CAP or not duration:
@@ -249,17 +261,22 @@ def upload(
     reporter: Reporter,
     base_url: str = "http://127.0.0.1:8081",
     interval_s: int = 5,
+    meta: Optional[Dict[str, Any]] = None,
+    thumbs: Optional[List[Optional[str]]] = None,
+    audio_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Stream each part as multipart with a byte counter.
 
-    curl -s hides its progress meter, and a plain file body gives no counter
-    either, so the body is built as a readable stream that counts the bytes it
-    hands to the socket. That count is what drives the 5-second edit.
+    curl -s hides its progress meter, so the body is built here as a readable
+    stream that counts the bytes it hands to the socket; that count drives the
+    5-second edit. Video goes out as sendVideo with duration, size and a
+    thumbnail so Telegram shows the real length and streams it inline.
     """
     import http.client
     import uuid
 
-    results = []
+    meta = meta or {}
+    results: List[Dict[str, Any]] = []
     total = len(parts)
     parsed = urllib.parse.urlparse(base_url)
     host, port = parsed.hostname or "127.0.0.1", parsed.port or 8081
@@ -268,59 +285,96 @@ def upload(
         caption = title if total == 1 else f"{title} — جزء {i} من {total}"
         boundary = "----dowupl" + uuid.uuid4().hex
         size = os.path.getsize(path)
-        head = (
+        method = "sendAudio" if audio_only else "sendVideo"
+        field = "audio" if audio_only else "video"
+
+        fields = [("chat_id", str(chat_id)), ("caption", caption)]
+        if audio_only:
+            fields.append(("performer", "DowUpl"))
+            if meta.get("duration"):
+                fields.append(("duration", str(int(meta["duration"]))))
+        else:
+            fields.append(("supports_streaming", "true"))
+            for key in ("duration", "width", "height"):
+                if meta.get(key):
+                    fields.append((key, str(int(meta[key]))))
+
+        head = b""
+        for name, value in fields:
+            head += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").encode()
+        head += (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n'
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n'
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="video"; filename="part.mp4"\r\n'
-            f"Content-Type: video/mp4\r\n\r\n"
+            f'Content-Disposition: form-data; name="{field}"; filename="part.mp4"\r\n'
+            f"Content-Type: {'audio/mp4' if audio_only else 'video/mp4'}\r\n\r\n"
         ).encode()
+
+        thumb_path = (thumbs or [None] * total)[i - 1] if thumbs else None
+        mid = b""
+        if thumb_path and os.path.exists(thumb_path):
+            mid = (
+                f"\r\n--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="thumb"; filename="thumb.jpg"\r\n'
+                f"Content-Type: image/jpeg\r\n\r\n"
+            ).encode()
         tail = f"\r\n--{boundary}--\r\n".encode()
+
+        segments: List[Any] = [(head, None), (path, os.path.getsize(path))]
+        if mid:
+            segments.append((mid, None))
+            segments.append((thumb_path, os.path.getsize(thumb_path)))
+        segments.append((tail, None))
+        total_len = sum(len(s) if isinstance(s, bytes) else n for s, n in segments)
 
         state = {"sent": 0, "last_post": 0.0}
 
         class Body:
             def __init__(self) -> None:
-                self.f = open(path, "rb")
-                self.stage = 0
+                self.seg = 0
+                self.offset = 0
+                self.f = None
 
-            def read(self, n: int = 65536) -> bytes:
-                if self.stage == 0:
-                    self.stage = 1
-                    state["sent"] += len(head)
-                    return head
-                chunk = self.f.read(n)
-                if chunk:
-                    state["sent"] += len(chunk)
-                    now = time.time()
-                    if now - state["last_post"] >= interval_s:
-                        state["last_post"] = now
-                        pct = (i - 1) * 100 / total + (len(chunk) and 0) + (size and 0)
-                        done = min(1.0, (state["sent"] - len(head)) / size) if size else 0
-                        reporter.progress("uploading", ((i - 1) + done) * 100 / total, size=size)
-                    return chunk
-                if self.stage == 1:
-                    self.stage = 2
-                    return tail
+            def read(self, n: int = 262144) -> bytes:
+                while self.seg < len(segments):
+                    src, _size = segments[self.seg]
+                    if isinstance(src, bytes):
+                        self.seg += 1
+                        state["sent"] += len(src)
+                        return src
+                    if self.f is None:
+                        self.f = open(src, "rb")
+                    chunk = self.f.read(n)
+                    if chunk:
+                        state["sent"] += len(chunk)
+                        now = time.time()
+                        if now - state["last_post"] >= interval_s and size:
+                            state["last_post"] = now
+                            done = min(1.0, self.offset / size)
+                            self.offset += len(chunk)
+                            reporter.progress("uploading", ((i - 1) + done) * 100 / total, size=size)
+                        else:
+                            self.offset += len(chunk)
+                        return chunk
+                    self.f.close()
+                    self.f = None
+                    self.seg += 1
                 return b""
 
             def close(self) -> None:
-                self.f.close()
+                if self.f:
+                    self.f.close()
 
         body = Body()
         conn = http.client.HTTPConnection(host, port, timeout=1800)
+        status = 0
+        raw = ""
         try:
-            conn.putrequest("POST", f"/bot{token}/sendVideo")
+            conn.putrequest("POST", f"/bot{token}/{method}")
             conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
-            conn.putheader("Content-Length", str(len(head) + size + len(tail)))
+            conn.putheader("Content-Length", str(total_len))
             conn.putheader("User-Agent", "dowupl-runner/1.0")
             conn.endheaders()
             while True:
-                chunk = body.read(262144)
+                chunk = body.read()
                 if not chunk:
                     break
                 conn.send(chunk)
@@ -329,8 +383,6 @@ def upload(
             status = resp.status
         except Exception as exc:  # noqa: BLE001
             results.append({"part": i, "ok": False, "error": f"{type(exc).__name__}: {exc}", "bytes": size})
-            body.close()
-            conn.close()
             break
         finally:
             try:
