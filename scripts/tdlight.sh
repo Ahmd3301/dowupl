@@ -24,7 +24,7 @@ R="$DIR/rootfs"
 echo "tdlight $(LD_LIBRARY_PATH=$R/usr/lib:$R/lib $R/lib/ld-musl-x86_64.so.1 --library-path $R/usr/lib:$R/lib $R/usr/local/bin/telegram-bot-api --version)"
 LD_LIBRARY_PATH=$R/usr/lib:$R/lib nohup "$R/lib/ld-musl-x86_64.so.1" --library-path "$R/usr/lib:$R/lib" \
   "$R/usr/local/bin/telegram-bot-api" --api-id="$API_ID" --api-hash="$API_HASH" --local \
-  --http-port="$PORT" --dir="$DIR/data" --log="$DIR/server.log" --verbosity=5 \
+  --http-port="$PORT" --dir="$DIR/data" --log="$DIR/server.log" --verbosity=1 \
   > "$DIR/stdout.log" 2>&1 &
 echo $! > "$DIR/pid"
 for _ in $(seq 1 40); do

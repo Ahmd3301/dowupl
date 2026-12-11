@@ -96,6 +96,8 @@ class KrmzySession:
         self._s = creq.Session()
         self.timeout = timeout
         self.trace: List[str] = []
+        # Variant URL -> sizes.VariantSize, so one probe measures each rung once.
+        self.size_cache: Dict[str, Any] = {}
 
     def close(self) -> None:
         try:
@@ -136,16 +138,36 @@ class KrmzySession:
         self.trace.append(f"GET {url} -> {resp.status_code} ({len(body)}B)")
         return int(resp.status_code), body
 
-    def get_raw(self, url: str, referer: Optional[str] = None) -> Tuple[int, bytes]:
-        """Bytes, for sampling media segments (they are not text)."""
+    def request(self, method: str, url: str, referer: Optional[str] = None,
+                extra: Optional[Dict[str, str]] = None):
+        """Any method, same header discipline. Returns the response, or None."""
         headers = self.headers(referer or HOME + "/")
+        if extra:
+            headers.update(extra)
         self._guard(headers)
         try:
-            resp = self._s.get(url, headers=headers, timeout=self.timeout, allow_redirects=True)
+            return self._s.request(method, url, headers=headers, timeout=self.timeout, allow_redirects=True)
         except Exception as exc:
-            self.trace.append(f"GET {url} -> ERR {type(exc).__name__}: {exc}")
-            return 0, b""
-        return int(resp.status_code), resp.content or b""
+            self.trace.append(f"{method} {url.split('?')[0]} -> ERR {type(exc).__name__}")
+            return None
+
+    def head(self, url: str, referer: Optional[str] = None) -> Optional[int]:
+        """The real byte length of one segment, or None.
+
+        This CDN answers HEAD with Content-Length. Where it does not, a single
+        ranged byte carries the total in Content-Range.
+        """
+        resp = self.request("HEAD", url, referer)
+        if resp is not None:
+            length = resp.headers.get("content-length")
+            if resp.status_code == 200 and length and str(length).isdigit():
+                return int(length)
+        ranged = self.request("GET", url, referer, extra={"Range": "bytes=0-0"})
+        if ranged is not None and ranged.status_code == 206:
+            total = (ranged.headers.get("content-range") or "").rsplit("/", 1)[-1].strip()
+            if total.isdigit():
+                return int(total)
+        return None
 
     def post(self, url: str, data: Dict[str, str], referer: Optional[str] = None) -> Tuple[int, str]:
         headers = self.headers(referer or HOME + "/")

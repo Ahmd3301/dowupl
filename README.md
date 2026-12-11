@@ -13,15 +13,15 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 | Platform | Site layer | Stream | Download | Verdict |
 | --- | --- | --- | --- | --- |
 | Krmzy | works | works | works | the only platform verified end to end |
-| Majed Koora | works | not observed yet | not run | the API only exposes `watch_url` once a match kicks off |
-| TopCinema | works | blocked | not run | 5 servers resolve to iframes; 2 embeds answer 403 Cloudflare, 3 return no manifest |
+| Majed Koora | works | **no stream exists** | n/a | live scores only: a match went live and finished without ever publishing a `watch_url` |
+| TopCinema | works | works via Mixdrop | works | Mixdrop's packed page unpacks to a progressive MP4; VideoTube and UpDown are Cloudflare 403, Doodstream needs a Turnstile token, Streamtape 404s |
 | FaselHD (`faselhd.cc`) | blocked | n/a | n/a | every content path answers 403 `cf-mitigated: challenge`; Playwright never gets a `cf_clearance` cookie |
 | `fasselhd.com` | dead | n/a | n/a | a different site: single-page shell over a JSON API whose upstream panel returns 404 |
 | EgyDead | blocked | n/a | n/a | all 8 known hosts answer 403 challenge from this egress |
 
 **Krmzy.** Episode `حيث تشرق الشمس الحلقة 12`, duration 8718.367s. Four servers: Arab HD and Turk resolve; `express` is a bare token and ok.ru returns no manifest, both reported as named errors. Arab HD exposes 4 variants (360p 327147 bps, 480p 547119, 720p 1280454, 1080p 3525228), Turk 2 (360p, 480p). Downloads verified with ffprobe: 720p 120s = 23,833,278 B, h264 1280x720, aac stereo, 120.033s; 360p 600s = 28,552,485 B, h264 640x360, aac mono, 600.033s. `python -m yt_dlp -F` lists all four with size estimates.
 
-**Majed Koora.** Host `majed-koora.site`, `/api/matches` works with the Riyadh-date fix. `resolve` fails honestly before kickoff ("no stream yet, state=upcoming") because the API leaves `watch_url` empty until a match goes live. The stream path is therefore unverified.
+**Majed Koora - conclusion (11 Dec 2026): no downloadable stream.** Host `majed-koora.site` and `/api/matches` work with the Riyadh-date fix, but the API never publishes `watch_url`. Checked across a full match day: 11 matches at 14:10, one of them live at 15:00 (5970222, القادسية vs الفتح, 14:40 kickoff), and the same match after it finished - every check returned `watch_ready=false, watch_available=false, watch_url` absent. It is a live-scores site, not a stream source. Do not build an extractor on it without new evidence that the field exists.
 
 **TopCinema.** `topcinema.io` answers 403 challenge; `topcinema.cam` chains through two hosts to `topcineema.com`. Series, seasons, episodes, the five servers and the `Server.php` POST all work. The embeds do not: VideoTube (`down.vidtube.one`) and UpDown (`updown.cam`) answer 403 with a Cloudflare challenge, Doodstream and Mixdrop answer 200 with no manifest, Streamtape answers 404.
 
@@ -29,7 +29,7 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 
 **EgyDead.** Eight hosts tried (`tv11.egydead.live`, `egy-dead.name`, `egydead.cam/.plus/.one/.meme/.live`, `www.egydead.live`), all 403 challenge. No open host was found on Telegram either.
 
-**Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
+**Known gaps:** an EgyDead/FaselHD path that needs a non-datacenter egress, a Doodstream path that needs a Turnstile token, and YouTube from a datacenter IP (bot check). Everything else goes to yt-dlp, see below.
 
 ## How a request flows
 
