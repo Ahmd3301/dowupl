@@ -37,6 +37,14 @@ async function tg(env, method, payload) {
   return res.json();
 }
 
+function isSeries(url) {
+  try {
+    return /\/series\//i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isSupported(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
@@ -108,13 +116,14 @@ async function handleMessage(env, msg) {
   }
 
   const stub = await userQueue(env, userId);
-  const job = { id: crypto.randomUUID(), user_id: userId, chat_id: chatId, url: text, lang };
+  const kind = isSeries(text) ? "series" : "episode";
+  const job = { id: crypto.randomUUID(), user_id: userId, chat_id: chatId, url: text, lang, kind };
   const res = await stub.fetch("https://queue/enqueue", {
     method: "POST",
     body: JSON.stringify({ op: "enqueue", job }),
   });
   const out = await res.json();
-  return { handled: "queued", job_id: out.job?.id, message_id: out.job?.message_id ?? null };
+  return { handled: kind === "series" ? "series_queued" : "queued", job_id: out.job?.id, message_id: out.job?.message_id ?? null };
 }
 
 async function handleCallback(env, cq) {
@@ -135,6 +144,23 @@ async function handleCallback(env, cq) {
       text: t(langCode, "lang_set"),
     });
     return { handled: "lang_callback", lang: langCode };
+  }
+
+  if (data.startsWith("e:")) {
+    const [, jobId, idx] = data.split(":");
+    const stub = await userQueue(env, userId);
+    const res = await stub.fetch("https://queue/get", { method: "POST", body: JSON.stringify({ op: "get", job_id: jobId }) });
+    const out = await res.json();
+    const ep = (out.job?.episodes || [])[Number(idx)];
+    if (!ep) {
+      await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: t(lang, "error") });
+      return { handled: "episode_missing", job_id: jobId };
+    }
+    const job = { id: crypto.randomUUID(), user_id: userId, chat_id: chatId, url: ep.url, lang, kind: "episode" };
+    const r2 = await stub.fetch("https://queue/enqueue", { method: "POST", body: JSON.stringify({ op: "enqueue", job }) });
+    const o2 = await r2.json();
+    await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: t(lang, "processing") });
+    return { handled: "episode_queued", job_id: o2.job?.id, episode: ep.label };
   }
 
   if (data.startsWith("q:")) {

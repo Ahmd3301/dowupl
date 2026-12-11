@@ -9,7 +9,7 @@ name: dowupl
 
 on:
   repository_dispatch:
-    types: [dowupl_probe, dowupl_download]
+    types: [dowupl_probe, dowupl_download, dowupl_series]
   workflow_dispatch:
     inputs:
       url:
@@ -86,6 +86,33 @@ jobs:
           echo "post status $code"
           cat /tmp/post.out
           test "$code" = "200"
+
+  series:
+    if: github.event.action == 'dowupl_series'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -e .
+      - name: mask inputs
+        run: |
+          echo "::add-mask::${{ github.event.client_payload.url }}"
+          echo "::add-mask::${{ github.event.client_payload.job_id }}"
+      - name: list episodes
+        env:
+          URL: ${{ github.event.client_payload.url }}
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+          USER_ID: ${{ github.event.client_payload.user_id }}
+          ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
+        run: |
+          set -euo pipefail
+          python -m dowupl.cli series-job --url "$URL"
 
   download:
     if: github.event.action == 'dowupl_download'

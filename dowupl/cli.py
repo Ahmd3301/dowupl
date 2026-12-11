@@ -224,6 +224,42 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 3
 
 
+def cmd_series_job(args: argparse.Namespace) -> int:
+    import os
+
+    from .krmzy import Krmzy, KrmzySession, episode_number
+    from .runner import Reporter
+
+    job_id = os.environ.get("JOB_ID", "")
+    user_id = os.environ.get("USER_ID", "")
+    worker = os.environ.get("WORKER_URL", "")
+    secret = os.environ.get("ACTION_SECRET", "")
+    if not (job_id and user_id and worker and secret):
+        print("series-job needs JOB_ID, USER_ID, WORKER_URL and ACTION_SECRET", file=sys.stderr)
+        return 2
+    reporter = Reporter(worker, secret, job_id, user_id)
+
+    session = KrmzySession()
+    try:
+        ext = Krmzy(session)
+        title = ext.series_name(args.url)
+        urls = ext.episodes(args.url)
+    except Exception as exc:  # noqa: BLE001
+        reporter.post("failed")
+        print(f"series failed: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    finally:
+        session.close()
+
+    episodes = []
+    for i, u in enumerate(urls):
+        n = episode_number(u)
+        episodes.append({"index": i, "label": f"الحلقة {n}" if n else f"#{i + 1}", "url": u})
+    reporter.post("series", {"title": title, "episodes": episodes})
+    print(json.dumps({"ok": True, "episodes": len(episodes), "title": title}, ensure_ascii=False))
+    return 0
+
+
 def cmd_download_job(args: argparse.Namespace) -> int:
     import os
 
@@ -397,6 +433,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-ffprobe", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_probe)
+
+    sp = sub.add_parser("series-job", help="resolve a series page to its episode list")
+    sp.add_argument("--url", required=True)
+    sp.set_defaults(func=cmd_series_job)
 
     sp = sub.add_parser("download-job", help="download, split if needed, upload through tdlight")
     sp.add_argument("--url", required=True)

@@ -123,7 +123,7 @@ export class JobQueue {
         job.probe_attempts = (job.probe_attempts || 0) + 1;
         job.updated = Date.now();
         await this.save(data);
-        const status = await this.github("dowupl_probe", {
+        const status = await this.github(job.kind === "series" ? "dowupl_series" : "dowupl_probe", {
           job_id: job.id,
           url: job.url,
           chat_id: job.chat_id,
@@ -249,6 +249,10 @@ export class JobQueue {
     if (state === "done") {
       return t(lang, "done", { quality: job.quality || "", size: fmtBytes(job.bytes) });
     }
+    if (state === "series") {
+      const head = job.title || "";
+      return `${head}\n\n${t(lang, "choose_episode")}`;
+    }
     if (state === "ready") {
       const head = [job.title, job.duration_s ? `${Math.round(job.duration_s)}s` : null]
         .filter(Boolean)
@@ -263,6 +267,15 @@ export class JobQueue {
 
   async editMessage(job, text) {
     const payload = { chat_id: job.chat_id, message_id: job.message_id, text };
+    if (job.state === "series" && Array.isArray(job.episodes) && job.episodes.length) {
+      const buttons = job.episodes.slice(0, 60).map((e, i) => ({
+        text: e.label || String(i + 1),
+        callback_data: `e:${job.id}:${i}`,
+      }));
+      const rows = [];
+      for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
+      payload.reply_markup = { inline_keyboard: rows };
+    }
     if (job.state === "ready" && Array.isArray(job.formats) && job.formats.length) {
       const row = job.formats.map((f) => ({
         text: f.label || `${f.height}p`,
