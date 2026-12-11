@@ -42,9 +42,17 @@ jobs:
           python -m pip install -q -e .
       - name: mask inputs
         run: |
-          echo "::add-mask::${{ github.event.client_payload.url }}"
-          echo "::add-mask::${{ github.event.client_payload.job_id }}"
-          echo "::add-mask::${{ github.event.client_payload.message_id }}"
+          # Read the payload from the event file, never from a ${{ }} expansion:
+          # an interpolated value is printed verbatim in this step's command line,
+          # and this repo is public.
+          python3 - <<'PY'
+          import json, os
+          payload = json.load(open(os.environ["GITHUB_EVENT_PATH"])).get("client_payload") or {}
+          for key in ("url", "job_id", "chat_id", "message_id", "user_id"):
+              value = payload.get(key)
+              if value not in (None, ""):
+                  print("::add-mask::%s" % value)
+          PY
       - name: measure sizes (manual run)
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -98,10 +106,17 @@ jobs:
           ffmpeg -version | head -1
       - name: mask inputs
         run: |
-          echo "::add-mask::${{ github.event.client_payload.url }}"
-          echo "::add-mask::${{ github.event.client_payload.job_id }}"
-          echo "::add-mask::${{ github.event.client_payload.chat_id }}"
-          echo "::add-mask::${{ github.event.client_payload.message_id }}"
+          # Read the payload from the event file, never from a ${{ }} expansion:
+          # an interpolated value is printed verbatim in this step's command line,
+          # and this repo is public.
+          python3 - <<'PY'
+          import json, os
+          payload = json.load(open(os.environ["GITHUB_EVENT_PATH"])).get("client_payload") or {}
+          for key in ("url", "job_id", "chat_id", "message_id", "user_id"):
+              value = payload.get(key)
+              if value not in (None, ""):
+                  print("::add-mask::%s" % value)
+          PY
       - name: start tdlight
         env:
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
