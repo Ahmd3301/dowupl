@@ -356,7 +356,15 @@ def _resolve_topcinema(job: Job):
     return media.url, media.referer, meta.get("duration_s"), found.get("title") or "DowUpl", label, False
 
 
-def _finish(job: Job, bot: Bot, label: str, result: Dict[str, Any], duration: Optional[float], title: str) -> int:
+def _finish(
+    job: Job,
+    bot: Bot,
+    label: str,
+    result: Dict[str, Any],
+    duration: Optional[float],
+    title: str,
+    out_path: str,
+) -> int:
     """Split if it is over the wall, upload through tdlight, say done."""
     if not result["ok"]:
         raise RuntimeError("the download produced no file")
@@ -437,7 +445,7 @@ def _download_generic(job: Job, bot: Bot) -> int:
         on_progress=lambda pct, size, speed, eta: bot.progress(head, pct, size, speed, eta),
         duration=duration,
     )
-    return _finish(job, bot, label, result, duration, title)
+    return _finish(job, bot, label, result, duration, title, out_path)
 
 
 def _download(job: Job, bot: Bot) -> int:
@@ -465,7 +473,7 @@ def _download(job: Job, bot: Bot) -> int:
         adts=adts,
     )
 
-    return _finish(job, bot, label, result, duration, title)
+    return _finish(job, bot, label, result, duration, title, out_path)
 
 
 # ---------------------------------------------------------------- entry
