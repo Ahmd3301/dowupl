@@ -102,6 +102,23 @@ exported and the binding removed, delete the `dowupl_JobQueue` namespace through
 the API, then deploy with the class gone. Do not add a `deleted_classes`
 migration without doing it in that order - wrangler rejects it.
 
+## Everything else goes to yt-dlp
+
+Anything that is not Krmzy or TopCinema - YouTube, Vimeo, a direct `.m3u8` or
+`.mpd`, the long tail - is handed to yt-dlp in the Action (`dowupl/generic.py`),
+and its formats become the same buttons. Sizes are yt-dlp's own
+`filesize`/`filesize_approx`; when an HLS ladder carries no byte count the button
+uses `tbr x duration`, which is what yt-dlp itself calls `filesize_approx`. The
+download streams the chosen height with `--progress-template` and merges to MP4.
+
+Measured on a direct HLS link (`test-streams.mux.dev/x36xhzz/x36xhzz.m3u8`):
+five heights, 184p 19,530,370 estimated, and the real 184p download 20,049,873
+bytes, 634.6s, h264 320x184, aac stereo, in 13.3s.
+
+YouTube from this datacenter IP answers "Sign in to confirm you're not a bot",
+with or without the stored bot cookie, so YouTube is wired but unproven here. A
+residential egress or a fresh cookie is the precondition.
+
 ## This repo is public
 
 It went public on 11 Dec 2026. That makes every workflow log world-readable, so
