@@ -42,9 +42,9 @@ jobs:
           python -m pip install -q -e .
       - name: mask inputs
         run: |
-          # Read the payload from the event file, never from a ${{ }} expansion:
-          # an interpolated value is printed verbatim in this step's command line,
-          # and this repo is public.
+          # Read the payload from the event file, never by interpolating it into
+          # this step: an interpolated value is printed verbatim in the step's own
+          # command line, and this repo is public.
           python3 - <<'PY'
           import json, os
           payload = json.load(open(os.environ["GITHUB_EVENT_PATH"])).get("client_payload") or {}
@@ -106,9 +106,9 @@ jobs:
           ffmpeg -version | head -1
       - name: mask inputs
         run: |
-          # Read the payload from the event file, never from a ${{ }} expansion:
-          # an interpolated value is printed verbatim in this step's command line,
-          # and this repo is public.
+          # Read the payload from the event file, never by interpolating it into
+          # this step: an interpolated value is printed verbatim in the step's own
+          # command line, and this repo is public.
           python3 - <<'PY'
           import json, os
           payload = json.load(open(os.environ["GITHUB_EVENT_PATH"])).get("client_payload") or {}
