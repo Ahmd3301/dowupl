@@ -31,6 +31,14 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 
 **Not built yet:** the Cloudflare Worker, the Telegram bot, the Actions workflow. **Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
 
+## This repo is public
+
+It went public on 11 Dec 2026. That makes every workflow log world-readable, so
+`.github/workflows/fetch.yml` masks the URL and chat id inputs, keeps the
+extractor's JSON (which contains the resolved stream URL) in a file, and prints
+only numbers: `ok`, `platform`, `quality`, `bytes`, `duration_s`, `elapsed_s`.
+No cookie, token or user URL belongs in a log or a commit here.
+
 ## Pushing to GitHub from the sandbox
 
 `git remote add` is refused here by a managed-remote guard, so a plain

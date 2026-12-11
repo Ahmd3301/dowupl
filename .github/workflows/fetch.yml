@@ -1,0 +1,76 @@
+name: fetch
+
+# One job per request, nothing always-on. The Worker dispatches this when a user
+# sends a link and the job ends when the file is delivered. Keep it that way: a
+# chained, scheduled or matrix design multiplies usage, and this repo is public.
+#
+# Logs in a public repo are world-readable, so nothing here may print a URL the
+# user sent, a cookie, or a token. Inputs are masked, the extractor's JSON stays
+# in a file, and only progress numbers reach stdout.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "episode URL"
+        required: true
+      quality:
+        description: "best | 1080 | 720 | 480 | 360 | audio"
+        required: true
+        default: "720"
+      chat_id:
+        description: "Telegram chat to deliver to"
+        required: true
+
+concurrency:
+  group: fetch-${{ github.event.inputs.chat_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -e .
+
+      - name: mask inputs
+        # The URL and chat id are inputs, not secrets, so GitHub will not mask
+        # them on its own. Masking them here stops any accidental echo below.
+        run: |
+          echo "::add-mask::${{ github.event.inputs.url }}"
+          echo "::add-mask::${{ github.event.inputs.chat_id }}"
+
+      - name: fetch
+        env:
+          URL: ${{ github.event.inputs.url }}
+          QUALITY: ${{ github.event.inputs.quality }}
+        run: |
+          set -euo pipefail
+          python -m dowupl.cli fetch --url "$URL" --quality "$QUALITY" \
+            --out-dir /tmp/dowupl --ffmpeg ffmpeg --json > /tmp/result.json || true
+          # The result JSON carries the resolved stream URL, so it is summarised
+          # here rather than printed. Numbers only.
+          jq -c '{ok, platform, quality, bytes, duration_s, elapsed_s}' /tmp/result.json || true
+          test "$(jq -r '.ok // false' /tmp/result.json)" = "true"
+
+      - name: deliver
+        # Not wired yet: tdlight is not proven inside Actions. When it is, the
+        # bot token and the api credentials come from repository secrets, and
+        # this step must not echo them either.
+        run: |
+          echo "delivery step pending the tdlight spike"
+          ls -l /tmp/dowupl || true
