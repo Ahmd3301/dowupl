@@ -29,7 +29,78 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 
 **EgyDead.** Eight hosts tried (`tv11.egydead.live`, `egy-dead.name`, `egydead.cam/.plus/.one/.meme/.live`, `www.egydead.live`), all 403 challenge. No open host was found on Telegram either.
 
-**Not built yet:** the Cloudflare Worker, the Telegram bot, the Actions workflow. **Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
+**Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
+
+## How a request flows
+
+```
+Telegram -> Worker (webhook) -> repository_dispatch -> GitHub Actions run -> Telegram
+```
+
+The Worker answers the update, sends the "processing" message, keeps
+`job:<id> -> {url, chat_id, message_id, lang}` in KV and dispatches. It never
+learns the outcome: there is no queue, no Durable Object, no callback endpoint,
+and no secret shared with the runner.
+
+The Actions run owns the message from then on. It edits in the probe result and
+the quality buttons, then the download bar, then the upload state, then done or
+failed. Its last step posts "failed" if the run died before saying anything, so a
+dead run never leaves a stuck message.
+
+**Two requests from the same user are two independent runs.** There is no queue:
+both download and upload at the same time, each editing its own message. That is
+the trade the refactor made - the old Durable Object serialised them and could
+report progress back to the Worker, and both of those are gone on purpose.
+
+A quality tap arrives at the Worker as a `callback_query`. The Worker answers it,
+reads the job from KV and dispatches a download run carrying the chosen height.
+An episode tap dispatches a probe run with `episode_index`, so the Worker never
+holds the episode list.
+
+## File sizes are measured, not claimed
+
+The quality buttons show the size the delivered file will have, and it is within
+a few tenths of a percent:
+
+| Rung | Button said | File that arrived | Error |
+| --- | --- | --- | --- |
+| 360p | 316,822,101 | 317,699,655 | -0.28% |
+| 720p | 1,214,372,074 | 1,214,320,117 | +0.004% |
+
+Three things are involved and only one of them is trustworthy:
+
+1. The master playlist's `BANDWIDTH` is the encoder's claim. It was 12-30% below
+   what arrived, which is what the old estimate used.
+2. The sum of every segment's own `Content-Length` (one HEAD per segment, 872 of
+   them, 12 at a time) is exact for the transport but not for the file: ffmpeg
+   remuxes TS into MP4 and drops container overhead.
+3. So the remux ratio is measured, not assumed. Three four-segment windows (a
+   sixth, a half and five sixths of the way in) are remuxed with the exact
+   ffmpeg command the download uses; the byte-weighted ratio is applied to the
+   whole playlist. The ratio really does vary with the content - the same 360p
+   rung measured 0.899 to 0.945 across six windows - so one window is not enough
+   and the tail of a playlist is not representative.
+
+The same window gives the real resolution, which the ladder's `RESOLUTION`
+attribute has been wrong about: the rung labelled 1080p delivered 1280x720.
+Measuring costs about 40s per probe (3 rungs, 2,616 HEADs, 12 segments remuxed).
+
+## Deploy
+
+```bash
+export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=030186fe84be4761d5dbba6592bf00b3
+cd worker && npx wrangler deploy
+```
+
+Worker secrets: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_SECRET` (the webhook's
+`secret_token`), `GITHUB_TOKEN` (repo + workflow scope). Action secrets:
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`.
+
+The Durable Object is gone. Cloudflare refuses to drop a class that existing
+Durable Objects depend on, so the sequence was: deploy with the class still
+exported and the binding removed, delete the `dowupl_JobQueue` namespace through
+the API, then deploy with the class gone. Do not add a `deleted_classes`
+migration without doing it in that order - wrangler rejects it.
 
 ## This repo is public
 
