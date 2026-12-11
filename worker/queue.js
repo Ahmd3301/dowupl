@@ -115,9 +115,18 @@ export class JobQueue {
 
   // The head of the queue is the only job allowed to run.
   async pump(data) {
+    const now = Date.now();
     for (const id of data.order) {
       const job = data.jobs[id];
       if (!job || TERMINAL.has(job.state)) continue;
+      // A job that has not moved in 15 minutes must not block the user forever.
+      if (job.updated && now - job.updated > 15 * 60 * 1000) {
+        job.state = "failed";
+        job.updated = now;
+        await this.save(data);
+        await this.editMessage(job, t(job.lang || "ar", "failed"));
+        continue;
+      }
       if (job.state === "queued" && !job.probe_dispatched) {
         job.probe_dispatched = true;
         job.probe_attempts = (job.probe_attempts || 0) + 1;
