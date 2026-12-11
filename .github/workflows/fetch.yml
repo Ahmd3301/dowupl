@@ -108,7 +108,7 @@ jobs:
         env:
           URL: ${{ github.event.client_payload.url }}
           JOB_ID: ${{ github.event.client_payload.job_id }}
-          USER_ID: ${{ github.event.client_payload.user_id }}
+          USER_ID: ${{ github.event.client_payload.user_id || github.event.client_payload.chat_id }}
           ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
         run: |
           set -euo pipefail
@@ -147,7 +147,7 @@ jobs:
           URL: ${{ github.event.client_payload.url }}
           QUALITY: ${{ github.event.client_payload.quality }}
           JOB_ID: ${{ github.event.client_payload.job_id }}
-          USER_ID: ${{ github.event.client_payload.user_id }}
+          USER_ID: ${{ github.event.client_payload.user_id || github.event.client_payload.chat_id }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
