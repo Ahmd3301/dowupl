@@ -265,3 +265,8 @@ python -m dowupl.cli tc-servers <episode url>
 `tc-servers` stops at the iframe and probes each embed host, because that is
 where this IP is blocked: VideoTube and UpDown answer 403 with a Cloudflare
 challenge, Doodstream and Mixdrop answer 200 with no manifest, Streamtape 404s.
+
+## Backup of the live Worker
+
+`backups/dowupl-worker-2026-12-12.js` is the verbatim bundle the `dowupl` Worker was
+serving on 2026-12-12 (version 26), with the restore commands in `backups/README.md`.
