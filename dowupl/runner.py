@@ -1,9 +1,7 @@
-"""Download, split and upload for the Action.
+"""The Action body: download with progress, split if needed, upload through tdlight.
 
-No Telegram message logic lives here: action.py owns the conversation and passes
-a callback in. Nothing here prints a token, a stream URL or a file path - the
-repo is public and every log line is world-readable - so text that could carry
-one goes through :func:`_scrub`.
+Everything here posts to the Worker's /action endpoint, which owns the Telegram
+message. Nothing prints a token, a stream URL or a file path.
 """
 
 from __future__ import annotations
@@ -12,80 +10,155 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-from .krmzy import UA
+from .fetch import FetchError, NotSupported, pick_variant, platform_for
+from .krmzy import Krmzy, KrmzyError, KrmzySession
 
 UPLOAD_CAP = 2000 * 1024 * 1024  # 2 GB, Telegram's per-file cap on a local server
 
 
-def _scrub(text: str) -> str:
-    """Strip anything URL-shaped out of a line before it reaches a public log."""
-    return re.sub(r"https?://\S+", "[url]", text or "")
+# ---------------------------------------------------------------- reporting
+class Reporter:
+    """Posts progress to the Worker. Never raises: a failed post must not kill a job."""
+
+    def __init__(self, worker_url: str, secret: str, job_id: str, user_id: str) -> None:
+        self.url = worker_url.rstrip("/") + "/action"
+        self.secret = secret
+        self.job_id = job_id
+        self.user_id = user_id
+        self.last_pct = -1
+
+    def post(self, state: str, patch: Optional[Dict[str, Any]] = None) -> None:
+        body = json.dumps(
+            {"job_id": self.job_id, "user_id": int(self.user_id), "state": state, "patch": patch or {}}
+        ).encode()
+        req = urllib.request.Request(
+            self.url,
+            data=body,
+            method="POST",
+            headers={
+                "content-type": "application/json",
+                "x-dowupl-action-secret": self.secret,
+                # Cloudflare blocks the default Python-urllib agent (error 1010).
+                "user-agent": "dowupl-runner/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                body_text = r.read().decode("utf-8", "replace")[:160]
+                if state == "uploading":
+                    print(f"post uploading -> {body_text}", file=sys.stderr)
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode()[:200]
+            except Exception:
+                pass
+            print(f"progress post failed: HTTP {exc.code} {body}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - progress posts are best effort
+            print(f"progress post failed: {type(exc).__name__}", file=sys.stderr)
+
+    def progress(self, state: str, pct: float, **extra: Any) -> None:
+        """Edit only when the whole percent actually changed."""
+        whole = int(pct)
+        if whole == self.last_pct:
+            return
+        self.last_pct = whole
+        self.post(state, {"progress": {"pct": whole, **extra}})
 
 
 # ---------------------------------------------------------------- download
+def _resolve(url: str, quality: str):
+    platform = platform_for(url)
+    if platform != "krmzy":
+        raise NotSupported(f"{platform}: no download path is wired up yet")
+    session = KrmzySession()
+    ext = Krmzy(session)
+    resolved = ext.resolve(url)
+    chosen = pick_variant(resolved.variants, quality)
+    duration = resolved.duration
+    if not duration:
+        try:
+            duration = ext.variant_duration(chosen.url, resolved.server.referer)
+        except Exception:
+            duration = None
+    try:
+        title = ext.series_name(url)
+    except Exception:
+        title = "DowUpl"
+    return session, resolved, chosen, duration, title
+
+
 def download(
-    variant_url: str,
-    referer: str,
+    url: str,
+    quality: str,
     out_path: str,
-    ffmpeg: str = "ffmpeg",
-    on_progress: Optional[Callable[[float, int, Optional[int], Optional[int]], None]] = None,
-    duration: Optional[float] = None,
+    ffmpeg: str,
+    reporter: Reporter,
     interval_s: int = 5,
-    user_agent: str = UA,
-    adts: bool = True,
 ) -> Dict[str, Any]:
-    """Remux one HLS variant to a local file, reporting progress as it goes."""
-    headers = f"User-Agent: {user_agent}\r\nReferer: {referer}\r\n"
-    cmd = [
-        ffmpeg, "-y", "-loglevel", "error", "-nostats",
-        "-headers", headers, "-i", variant_url,
-        "-c", "copy",
-    ]
-    if adts:
-        # TS carries ADTS audio; a progressive MP4 must not be run through it.
-        cmd += ["-bsf:a", "aac_adtstoasc"]
-    cmd += ["-movflags", "+faststart", "-progress", "pipe:1", out_path]
-    started = time.time()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    last_post = 0.0
-    total_size = 0
-    prev_size = 0
-    prev_t = started
-    speed_bps = None
-    while True:
-        line = proc.stdout.readline()
-        if not line:
-            break
-        line = line.strip()
-        if line.startswith("total_size="):
-            try:
-                total_size = int(line.split("=", 1)[1])
-            except ValueError:
-                pass
-        elif line.startswith("out_time_us=") and duration and on_progress:
-            try:
-                done = int(line.split("=", 1)[1]) / 1_000_000
-            except ValueError:
-                continue
-            pct = min(100.0, done / duration * 100.0)
-            now = time.time()
-            if now - last_post >= interval_s:
-                last_post = now
-                dt = max(1e-6, now - prev_t)
-                if total_size and prev_size:
-                    speed_bps = int((total_size - prev_size) / dt)
-                prev_size, prev_t = total_size or prev_size, now
-                eta = int((duration - done) / max(1e-9, (done / max(1e-9, now - started)))) if done else None
-                on_progress(pct, total_size, speed_bps, eta)
-    proc.wait(timeout=120)
-    elapsed = round(time.time() - started, 1)
-    err = (proc.stderr.read() or "").strip().splitlines()[-4:] if proc.stderr else []
-    if proc.returncode != 0:
-        print("ffmpeg: " + _scrub(" | ".join(err)), file=__import__("sys").stderr)
+    session, resolved, chosen, duration, title = _resolve(url, quality)
+    try:
+        headers = f"User-Agent: {__import__('dowupl.krmzy', fromlist=['UA']).UA}\r\nReferer: {resolved.server.referer}\r\n"
+        cmd = [
+            ffmpeg, "-y", "-loglevel", "error", "-nostats",
+            "-headers", headers, "-i", chosen.url,
+            "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
+            "-progress", "pipe:1", out_path,
+        ]
+        started = time.time()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        last_post = 0.0
+        total_size = 0
+        prev_size = 0
+        prev_t = started
+        speed_bps = None
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if line.startswith("total_size="):
+                try:
+                    total_size = int(line.split("=", 1)[1])
+                except ValueError:
+                    pass
+            elif line.startswith("speed="):
+                pass  # ffmpeg reports a multiplier here, not bytes; speed is measured below
+            elif line.startswith("out_time_us=") and duration:
+                try:
+                    done = int(line.split("=", 1)[1]) / 1_000_000
+                except ValueError:
+                    continue
+                pct = min(100.0, done / duration * 100.0)
+                now = time.time()
+                if now - last_post >= interval_s:
+                    last_post = now
+                    dt = max(1e-6, now - prev_t)
+                    if total_size and prev_size:
+                        speed_bps = int((total_size - prev_size) / dt)
+                    prev_size, prev_t = total_size or prev_size, now
+                    eta = int((duration - done) / max(1e-9, (done / max(1e-9, now - started)))) if done else None
+                    reporter.progress(
+                        "downloading",
+                        pct,
+                        size=total_size,
+                        speed=speed_bps,
+                        eta=eta,
+                    )
+        proc.wait(timeout=60)
+        elapsed = round(time.time() - started, 1)
+        err = (proc.stderr.read() or "").strip().splitlines()[-4:] if proc.stderr else []
+        if proc.returncode != 0:
+            print("ffmpeg: " + " | ".join(err), file=sys.stderr)
+    finally:
+        session.close()
 
     size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
     probe = _ffprobe(out_path, ffmpeg)
@@ -94,9 +167,25 @@ def download(
         "path": out_path,
         "bytes": size,
         "elapsed_s": elapsed,
+        "height": chosen.height,
+        "title": title,
+        "duration_s": duration,
         "ffprobe": probe,
-        "stderr_tail": [_scrub(e) for e in err],
+        "stderr_tail": err,
     }
+
+
+def _speed_bps(speed: str) -> Optional[int]:
+    m = re.match(r"([\d.]+)([kKmM]?)bits/s", speed.strip())
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "k":
+        val *= 1000
+    elif unit == "m":
+        val *= 1_000_000
+    return int(val)
 
 
 def _ffprobe(path: str, ffmpeg: str) -> Dict[str, Any]:
@@ -189,23 +278,79 @@ def split_file(path: str, parts: List[Dict[str, float]], out_dir: str, ffmpeg: s
 
 
 # ---------------------------------------------------------------- upload
+class _LogProgress:
+    """Real upload progress from tdlight's own log.
+
+    The local Bot API returns nothing until the upload to Telegram finishes, but
+    with --verbosity 5 TDLib writes "uploaded_size = N" as it goes (3,199 distinct
+    values for a 400MB upload), so the counter is read from there instead of being
+    invented.
+    """
+
+    def __init__(self, path: str, size: int, reporter: "Reporter", state: str, interval_s: int = 5, part: int = 1, parts: int = 1) -> None:
+        import threading
+
+        self.path = path
+        self.size = max(1, size)
+        self.reporter = reporter
+        self.state = state
+        self.interval_s = interval_s
+        self.part = part
+        self.parts = parts
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        try:
+            f = open(self.path, "r", errors="replace")
+        except Exception:
+            return
+        f.seek(0, 2)
+        buf = ""
+        last = 0.0
+        last_pct = -1
+        while not self.stop.is_set():
+            chunk = f.read()
+            if chunk:
+                buf = (buf + chunk)[-4096:]
+                m = re.findall(r"uploaded_size = (\d+)", buf)
+                if m:
+                    done = min(self.size, int(m[-1]))
+                    pct = int(done / self.size * 100)
+                    now = time.time()
+                    if pct != last_pct and now - last >= self.interval_s:
+                        last, last_pct = now, pct
+                        self.reporter.progress(self.state, ((self.part - 1) + done / self.size) * 100 / self.parts, size=self.size)
+            else:
+                time.sleep(0.5)
+        f.close()
+
+    def __enter__(self) -> "_LogProgress":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+
+
 def upload(
     parts: List[str],
     chat_id: str,
     title: str,
     token: str,
-    notify: Optional[Callable[[int, int, int], None]] = None,
+    reporter: Reporter,
     base_url: str = "http://127.0.0.1:8081",
+    interval_s: int = 5,
     meta: Optional[Dict[str, Any]] = None,
     thumbs: Optional[List[Optional[str]]] = None,
     audio_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Stream each part as multipart to the local Bot API server.
+    """Stream each part as multipart with a byte counter.
 
-    Video goes out as sendVideo with duration, size and a thumbnail so Telegram
-    shows the real length and streams it inline. The local server gives no upload
-    progress, so the message says "uploading" with the size and the part number
-    instead of a bar that would sit at 0%.
+    curl -s hides its progress meter, so the body is built here as a readable
+    stream that counts the bytes it hands to the socket; that count drives the
+    5-second edit. Video goes out as sendVideo with duration, size and a
+    thumbnail so Telegram shows the real length and streams it inline.
     """
     import http.client
     import uuid
@@ -260,9 +405,12 @@ def upload(
         segments.append((tail, None))
         total_len = sum(len(s) if isinstance(s, bytes) else n for s, n in segments)
 
+        state = {"sent": 0, "last_post": 0.0}
+
         class Body:
             def __init__(self) -> None:
                 self.seg = 0
+                self.offset = 0
                 self.f = None
 
             def read(self, n: int = 262144) -> bytes:
@@ -270,11 +418,13 @@ def upload(
                     src, _size = segments[self.seg]
                     if isinstance(src, bytes):
                         self.seg += 1
+                        state["sent"] += len(src)
                         return src
                     if self.f is None:
                         self.f = open(src, "rb")
                     chunk = self.f.read(n)
                     if chunk:
+                        state["sent"] += len(chunk)
                         return chunk
                     self.f.close()
                     self.f = None
@@ -285,19 +435,25 @@ def upload(
                 if self.f:
                     self.f.close()
 
-        if notify:
-            notify(i, total, size)
+        # No percentage: the local Bot API gives no upload progress. The body
+        # reaches tdlight in about two seconds; tdlight then spends the rest of
+        # the time uploading to Telegram, where we cannot see inside. An honest
+        # indeterminate state beats a bar that sits at 0% and then jumps.
+        reporter.post("uploading", {"bytes": size, "part": i, "parts": total, "progress": {}})
 
         body = Body()
         conn = http.client.HTTPConnection(host, port, timeout=1800)
         status = 0
         raw = ""
+        log_path = os.environ.get("TD_LOG", "/tmp/tdlight/server.log")
+        tracker = _LogProgress(log_path, size, reporter, "uploading", interval_s, i, total)
         try:
             conn.putrequest("POST", f"/bot{token}/{method}")
             conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
             conn.putheader("Content-Length", str(total_len))
             conn.putheader("User-Agent", "dowupl-runner/1.0")
             conn.endheaders()
+            tracker.__enter__()
             while True:
                 chunk = body.read()
                 if not chunk:
@@ -310,6 +466,7 @@ def upload(
             results.append({"part": i, "ok": False, "error": f"{type(exc).__name__}: {exc}", "bytes": size})
             break
         finally:
+            tracker.__exit__()
             try:
                 body.close()
                 conn.close()

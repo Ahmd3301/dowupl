@@ -1,21 +1,18 @@
 // DowUplBot front door.
 //
-// The Worker receives the update, answers it, dispatches one GitHub Actions run
-// and stops. It never learns the outcome: the Action owns every edit after the
-// first "processing" message, so there is no queue, no state machine and no
-// callback endpoint here. What stays is the webhook secret check, update dedupe,
-// the AR/EN strings, each user's language, and one KV entry per job
-// (job:<id> -> {url, chat_id, message_id, lang}) so a button tap knows which link
-// and which message it belongs to.
-//
-// Two requests from the same user are two independent Action runs.
+// The Worker owns the webhook and the commands. Everything about a job - queue
+// position, state, the Telegram message it edits - lives in the user's Durable
+// Object (see queue.js). The Action posts back to /action, which is the only
+// path that can move a job forward.
 
-import { t } from "./strings.js";
+import { STRINGS, t } from "./strings.js";
 
-const SUPPORTED_HOSTS = ["krmzy", "topcin"];
+// The Durable Object class must be exported from the entrypoint.
+export { JobQueue } from "./queue.js";
+
+const SUPPORTED_HOSTS = ["krmzy"];
 const DEDUPE_TTL = 60 * 15;
 const LANG_TTL = 60 * 60 * 24 * 365;
-const JOB_TTL = 60 * 60 * 24;
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -37,7 +34,15 @@ async function tg(env, method, payload) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return res.json().catch(() => ({}));
+  return res.json();
+}
+
+function isSeries(url) {
+  try {
+    return /\/series\//i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
 }
 
 function isSupported(url) {
@@ -49,54 +54,17 @@ function isSupported(url) {
   }
 }
 
+async function userQueue(env, userId) {
+  const id = env.JOBS.idFromName(`user:${userId}`);
+  return env.JOBS.get(id);
+}
+
 async function getLang(env, userId) {
   return (await env.DOWUPL_KV.get(`lang:${userId}`)) || "ar";
 }
 
 async function setLang(env, userId, lang) {
   await env.DOWUPL_KV.put(`lang:${userId}`, lang, { expirationTtl: LANG_TTL });
-}
-
-async function saveJob(env, job) {
-  await env.DOWUPL_KV.put(`job:${job.id}`, JSON.stringify(job), { expirationTtl: JOB_TTL });
-}
-
-async function loadJob(env, jobId) {
-  if (!jobId) return null;
-  const raw = await env.DOWUPL_KV.get(`job:${jobId}`);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-// Fire and forget: the run reports to Telegram itself, so a dispatch that
-// returns 204 is the whole of this Worker's knowledge about the job.
-async function dispatch(env, eventType, payload) {
-  const res = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/dispatches`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${env.GITHUB_TOKEN}`,
-      accept: "application/vnd.github+json",
-      "content-type": "application/json",
-      "user-agent": "dowupl-worker",
-    },
-    body: JSON.stringify({ event_type: eventType, client_payload: payload }),
-  });
-  return res.status;
-}
-
-function payloadFor(job, extra = {}) {
-  return {
-    job_id: job.id,
-    url: job.url,
-    chat_id: job.chat_id,
-    message_id: job.message_id,
-    lang: job.lang,
-    ...extra,
-  };
 }
 
 // ------------------------------------------------------------------ commands
@@ -147,27 +115,15 @@ async function handleMessage(env, msg) {
     return { handled: "unsupported", message_id: r?.result?.message_id ?? null };
   }
 
-  const sent = await tg(env, "sendMessage", { chat_id: chatId, text: t(lang, "processing") });
-  const job = {
-    id: crypto.randomUUID(),
-    url: text,
-    chat_id: chatId,
-    message_id: sent?.result?.message_id ?? null,
-    lang,
-  };
-  await saveJob(env, job);
-  const status = await dispatch(env, "dowupl_job", payloadFor(job));
-  if (!(status >= 200 && status < 300)) {
-    // The run never started, so nothing will ever edit this message. Saying so
-    // is the one thing the Worker still knows about the job.
-    await tg(env, "editMessageText", {
-      chat_id: chatId,
-      message_id: job.message_id,
-      text: t(lang, "failed"),
-    });
-    return { handled: "dispatch_failed", job_id: job.id, status };
-  }
-  return { handled: "queued", job_id: job.id, status };
+  const stub = await userQueue(env, userId);
+  const kind = isSeries(text) ? "series" : "episode";
+  const job = { id: crypto.randomUUID(), user_id: userId, chat_id: chatId, url: text, lang, kind };
+  const res = await stub.fetch("https://queue/enqueue", {
+    method: "POST",
+    body: JSON.stringify({ op: "enqueue", job }),
+  });
+  const out = await res.json();
+  return { handled: kind === "series" ? "series_queued" : "queued", job_id: out.job?.id, message_id: out.job?.message_id ?? null };
 }
 
 async function handleCallback(env, cq) {
@@ -176,6 +132,7 @@ async function handleCallback(env, cq) {
   const data = cq.data || "";
   const chatId = cq.message?.chat?.id;
   const userId = cq.from?.id ?? chatId;
+  const messageId = cq.message?.message_id ?? null;
   const lang = await getLang(env, userId);
 
   if (data.startsWith("lang:")) {
@@ -183,51 +140,90 @@ async function handleCallback(env, cq) {
     await setLang(env, userId, langCode);
     await tg(env, "editMessageText", {
       chat_id: chatId,
-      message_id: cq.message?.message_id ?? null,
+      message_id: messageId,
       text: t(langCode, "lang_set"),
     });
     return { handled: "lang_callback", lang: langCode };
   }
 
-  // e:<job>:<episode number>  a tap on the episode menu
-  // q:<job>:<height>[:<num>]  a tap on a quality button
-  //
-  // The number, not a list index: the site adds episodes, and an index that
-  // shifts between rendering the menu and the tap would silently hand the user
-  // the episode next to the one they pressed.
-  const [kind, jobId, arg, ep] = data.split(":");
-  const job = await loadJob(env, jobId);
-  if (!job) {
-    await tg(env, "editMessageText", {
-      chat_id: chatId,
-      message_id: cq.message?.message_id ?? null,
-      text: t(lang, "failed"),
-    });
-    return { handled: "unknown_job", job_id: jobId };
+  if (data.startsWith("e:")) {
+    const [, jobId, idx] = data.split(":");
+    const stub = await userQueue(env, userId);
+    const res = await stub.fetch("https://queue/get", { method: "POST", body: JSON.stringify({ op: "get", job_id: jobId }) });
+    const out = await res.json();
+    const ep = (out.job?.episodes || [])[Number(idx)];
+    if (!ep) {
+      await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: t(lang, "error") });
+      return { handled: "episode_missing", job_id: jobId };
+    }
+    const job = { id: crypto.randomUUID(), user_id: userId, chat_id: chatId, url: ep.url, lang, kind: "episode" };
+    const r2 = await stub.fetch("https://queue/enqueue", { method: "POST", body: JSON.stringify({ op: "enqueue", job }) });
+    const o2 = await r2.json();
+    await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: t(lang, "processing") });
+    return { handled: "episode_queued", job_id: o2.job?.id, episode: ep.label };
   }
 
-  const extra = {};
-  if (kind === "e") extra.episode = Number(arg);
-  if (kind === "q") {
-    extra.quality = arg;
-    if (ep !== undefined && ep !== "") extra.episode = Number(ep);
-  }
-  const status = await dispatch(env, kind === "q" ? "dowupl_download" : "dowupl_job", payloadFor(job, extra));
-  if (!(status >= 200 && status < 300)) {
-    await tg(env, "editMessageText", {
-      chat_id: job.chat_id,
-      message_id: job.message_id,
-      text: t(job.lang, "failed"),
+  if (data.startsWith("q:")) {
+    const [, jobId, quality] = data.split(":");
+    const stub = await userQueue(env, userId);
+    const res = await stub.fetch("https://queue/event", {
+      method: "POST",
+      body: JSON.stringify({
+        op: "event",
+        job_id: jobId,
+        state: "downloading",
+        patch: { quality },
+      }),
     });
-    return { handled: "dispatch_failed", job_id: jobId, status };
+    const out = await res.json();
+    if (!out.applied) {
+      await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: t(lang, "error") });
+      return { handled: "quality_rejected", job_id: jobId, reason: out.reason };
+    }
+    return { handled: "quality_chosen", job_id: jobId, quality };
   }
-  return { handled: kind === "q" ? "quality_chosen" : "episode_chosen", job_id: jobId, extra };
+
+  return { handled: "callback_ignored", data };
 }
 
 // ------------------------------------------------------------------ entry
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    // The Action posts results here. Authenticated separately from Telegram.
+    if (request.method === "POST" && url.pathname === "/action") {
+      const secret = request.headers.get("x-dowupl-action-secret") || "";
+      if (!constantTimeEqual(secret, env.ACTION_SECRET)) {
+        return new Response("forbidden", { status: 401 });
+      }
+      const body = await request.json().catch(() => ({}));
+      if (!body.job_id || !body.user_id || !body.state) return json({ ok: false, error: "bad request" }, 400);
+      const stub = await userQueue(env, body.user_id);
+      const res = await stub.fetch("https://queue/event", {
+        method: "POST",
+        body: JSON.stringify({
+          op: "event",
+          job_id: body.job_id,
+          state: body.state,
+          patch: body.patch || {},
+        }),
+      });
+      const out = await res.json();
+      return json({ ok: true, applied: out.applied, reason: out.reason });
+    }
+
+    // The Action can re-read a job's durable state (protected like /action).
+    if (request.method === "GET" && url.pathname === "/job") {
+      const secret = request.headers.get("x-dowupl-action-secret") || "";
+      if (!constantTimeEqual(secret, env.ACTION_SECRET)) return new Response("forbidden", { status: 401 });
+      const jobId = url.searchParams.get("job_id") || "";
+      const userId = url.searchParams.get("user_id") || "";
+      if (!jobId || !userId) return json({ ok: false, error: "bad request" }, 400);
+      const stub = await userQueue(env, userId);
+      const res = await stub.fetch("https://queue/get", { method: "POST", body: JSON.stringify({ op: "get", job_id: jobId }) });
+      return json({ ok: true, ...(await res.json()) });
+    }
 
     if (request.method !== "POST" || url.pathname !== "/tg") {
       return new Response("ok", { status: 200 });

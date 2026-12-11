@@ -15,15 +15,14 @@ for the audio track of the best variant on its own.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
+from urllib.parse import urljoin
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from .krmzy import Krmzy, KrmzyError, KrmzySession, Variant, download_hls
-from .sizes import measure_variants
 
 
 class FetchError(RuntimeError):
@@ -44,7 +43,7 @@ def platform_for(url: str) -> str:
         return "krmzy"
     if "majed-koora" in host:
         return "majed"
-    if "topcin" in host:
+    if "topcinem" in host:
         return "topcinema"
     if "faselhd" in host:
         return "faselhd"
@@ -100,8 +99,6 @@ def fetch(
 ) -> Dict[str, Any]:
     """Resolve, download and verify one URL. Returns the result dict."""
     platform = platform_for(url)
-    if platform == "topcinema":
-        return _fetch_topcinema(url, out_dir, name, ffmpeg, timeout_s)
     if platform != "krmzy":
         raise NotSupported(
             f"{platform}: the site layer is ported but no download path is wired up "
@@ -171,6 +168,80 @@ def fetch(
 
 
 
+# ---------------------------------------------------------------- measuring
+def _playlist_segments(text: str, base: str) -> List[Dict[str, Any]]:
+    """EXTINF durations and segment URLs from a media playlist."""
+    out: List[Dict[str, Any]] = []
+    dur = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXTINF"):
+            try:
+                dur = float(line.split(":", 1)[1].split(",")[0])
+            except Exception:
+                dur = None
+        elif line and not line.startswith("#"):
+            out.append({"url": urljoin(base, line), "duration": dur})
+            dur = None
+    return out
+
+
+def measure_variant(session, variant_url: str, referer: str, ffmpeg: str, sample: int = 5) -> Dict[str, Any]:
+    """Real duration, real bitrate and real resolution for one variant.
+
+    The master's BANDWIDTH/RESOLUTION attributes are the encoder's claims and
+    were wrong here (a "1080p" rung delivered 1280x720), so this reads the media
+    playlist and measures actual segments instead.
+    """
+    code, body = session.get(variant_url, referer=referer)
+    if code != 200:
+        return {}
+    segs = _playlist_segments(body, variant_url)
+    if not segs:
+        return {}
+    total = sum(s["duration"] or 0 for s in segs)
+    got_bytes = 0
+    got_seconds = 0.0
+    # Spread the sample across the playlist: the first segments are not
+    # representative (sampling only the head underestimated by 25% once).
+    n = len(segs)
+    idxs = sorted({min(n - 1, int(round(k * (n - 1) / max(1, sample - 1)))) for k in range(sample)})
+    for i in idxs:
+        s = segs[i]
+        c, chunk = session.get_raw(s["url"], referer=referer)
+        if not c or not chunk:
+            continue
+        got_bytes += len(chunk)
+        got_seconds += s["duration"] or 0
+    bps = int(got_bytes / got_seconds) if got_seconds else 0
+
+    width = height = None
+    ffprobe = os.path.join(os.path.dirname(ffmpeg), "ffprobe") if os.path.dirname(ffmpeg) else "ffprobe"
+    if not os.path.exists(ffprobe):
+        ffprobe = "ffprobe"
+    try:
+        res = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height", "-of", "csv=p=0", segs[0]["url"]],
+            capture_output=True, text=True, timeout=60,
+        ).stdout.strip()
+        if res:
+            parts = res.split(",")
+            width, height = int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+
+    return {
+        "duration": total or None,
+        "bytes_per_second": bps,
+        "size": int(bps * total) if (bps and total) else None,
+        "width": width,
+        "height": height,
+        "measured_segments": min(sample, len(segs)),
+        "segments": len(segs),
+    }
+
+
 # ---------------------------------------------------------------- probe
 def _og_image(html: str) -> Optional[str]:
     for pat in (
@@ -184,141 +255,9 @@ def _og_image(html: str) -> Optional[str]:
     return None
 
 
-# ---------------------------------------------------------------- topcinema
-def topcinema_media(url: str) -> Dict[str, Any]:
-    """A TopCinema watch page -> the one embed that actually serves a file.
-
-    Returns the media, the title, and every server's attempt so a failure can
-    name which embeds are gated instead of saying "not supported".
-    """
-    from .net import Fetcher, Session
-    from .topcinema import TopCinema, nav_headers, resolve_media
-
-    session = Session()
-    try:
-        tc = TopCinema(Fetcher(session), base=TopCinema.resolve_base(session)["base"])
-        watch = tc.watch_url(url)
-        media, attempts = resolve_media(tc, watch)
-        title = None
-        try:
-            title = tc.parse_name(tc.fetcher.get(watch, nav_headers(watch)))
-        except Exception:  # noqa: BLE001 - a missing title must not fail the probe
-            title = None
-    finally:
-        session.close()
-    return {
-        "watch": watch,
-        "title": title,
-        "media": media,
-        "attempts": [a.as_dict() for a in attempts],
-    }
-
-
-def _ffprobe_remote(url: str, referer: str, ffmpeg: str = "ffmpeg") -> Dict[str, Any]:
-    """Read the real resolution and duration straight off a remote media file."""
-    from .topcinema import UA
-
-    ffprobe = os.path.join(os.path.dirname(ffmpeg), "ffprobe") if os.path.dirname(ffmpeg) else "ffprobe"
-    if not os.path.exists(ffprobe):
-        ffprobe = "ffprobe"
-    headers = "User-Agent: %s\r\nReferer: %s\r\n" % (UA, referer)
-    try:
-        proc = subprocess.run(
-            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
-             "-headers", headers, "-i", url],
-            capture_output=True, text=True, timeout=120,
-        )
-        data = json.loads(proc.stdout or "{}")
-    except Exception:  # noqa: BLE001
-        return {}
-    streams = data.get("streams") or []
-    video = next((s for s in streams if s.get("codec_type") == "video"), {})
-    fmt = data.get("format") or {}
-    return {
-        "width": video.get("width"),
-        "height": video.get("height"),
-        "duration_s": float(fmt.get("duration") or 0) or None,
-        "bit_rate": int(fmt.get("bit_rate") or 0) or None,
-    }
-
-
-def _probe_topcinema(url: str, ffmpeg: str) -> Dict[str, Any]:
-    found = topcinema_media(url)
-    media = found["media"]
-    if media is None:
-        detail = "; ".join("%s: %s" % (a["server"], a["reason"]) for a in found["attempts"]) or "no servers"
-        raise FetchError("no embed served a file (%s)" % detail)
-    meta = _ffprobe_remote(media.url, media.referer, ffmpeg)
-    return {
-        "ok": True,
-        "platform": "topcinema",
-        "title": found["title"],
-        "duration_s": meta.get("duration_s"),
-        "thumbnail": None,
-        "server": media.server,
-        "formats": [
-            {
-                "height": meta.get("height"),
-                "width": meta.get("width"),
-                "ext": "mp4",
-                "tbr": round(meta["bit_rate"] / 1000) if meta.get("bit_rate") else None,
-                "size": media.size,
-                "size_source": "content-range",
-                "segments": 1,
-            }
-        ],
-        "attempts": found["attempts"],
-    }
-
-
-def _fetch_topcinema(url: str, out_dir: str, name: Optional[str], ffmpeg: str, timeout_s: int) -> Dict[str, Any]:
-    from .runner import download
-
-    found = topcinema_media(url)
-    media = found["media"]
-    if media is None:
-        detail = "; ".join("%s: %s" % (a["server"], a["reason"]) for a in found["attempts"]) or "no servers"
-        raise FetchError("no embed served a file (%s)" % detail)
-    meta = _ffprobe_remote(media.url, media.referer, ffmpeg)
-    stem = _safe_stem(name or "topcinema-%sp" % (meta.get("height") or "best"))
-    out_path = os.path.join(out_dir, stem + ".mp4")
-    result = download(
-        media.url, media.referer, out_path, ffmpeg=ffmpeg,
-        duration=meta.get("duration_s"), adts=False,
-    )
-    if not result.get("bytes"):
-        raise FetchError("the download produced no file")
-    probe_meta = result.get("ffprobe") or {}
-    video = probe_meta.get("video") or {}
-    audio = probe_meta.get("audio") or {}
-    return {
-        "ok": result.get("returncode") == 0,
-        "platform": "topcinema",
-        "title": found["title"],
-        "server": media.server,
-        "quality": "%sp" % (video.get("height") or meta.get("height")),
-        "path": result.get("path"),
-        "bytes": result.get("bytes", 0),
-        "elapsed_s": result.get("elapsed_s"),
-        "duration_s": probe_meta.get("duration_s") or meta.get("duration_s"),
-        "bit_rate": probe_meta.get("bit_rate"),
-        "video": {"codec": video.get("codec"), "width": video.get("width"), "height": video.get("height")},
-        "audio": {"codec": audio.get("codec"), "channels": audio.get("channels")},
-        "stderr_tail": result.get("stderr_tail"),
-        "attempts": found["attempts"],
-    }
-
-
-def probe(url: str, ffmpeg: str = "ffmpeg") -> Dict[str, Any]:
-    """What the bot needs to render the quality buttons: title, duration, poster, formats.
-
-    Each format carries the size the delivered file will have, summed from the
-    segments' own Content-Length and corrected for the remux (see sizes.py), not
-    the master playlist's claimed bandwidth.
-    """
+def probe(url: str) -> Dict[str, Any]:
+    """What the bot needs to render the quality buttons: title, duration, poster, formats."""
     platform = platform_for(url)
-    if platform == "topcinema":
-        return _probe_topcinema(url, ffmpeg)
     if platform != "krmzy":
         raise NotSupported(
             f"{platform}: no probe path is wired up yet (see README status)"
@@ -342,23 +281,27 @@ def probe(url: str, ffmpeg: str = "ffmpeg") -> Dict[str, Any]:
         except Exception:
             pass
 
-        measured = measure_variants(session, resolved, ffmpeg)
-        duration = resolved.duration or next(
-            (m["duration_s"] for m in measured if m.get("duration_s")), None
-        )
+        # Measure every rung instead of trusting the master playlist: its
+        # RESOLUTION and BANDWIDTH are the encoder's claims and were wrong here
+        # (a rung advertised as 1080p delivered 1280x720).
         formats = []
-        for m in measured:
+        duration = None
+        for v in variants:
+            m = measure_variant(session, v.url, resolved.server.referer, "ffprobe")
+            duration = duration or m.get("duration")
+            height = m.get("height") or v.height
             formats.append(
                 {
-                    "height": m["height"],
-                    "width": m["width"],
+                    "height": height,
                     "ext": "mp4",
-                    "tbr": round((m["bandwidth"] or 0) / 1000) or None,
-                    "size": m["bytes"],
-                    "size_source": m["size_source"],
-                    "segments": m["segments"],
+                    "tbr": round((m.get("bytes_per_second") or 0) * 8 / 1000) or (round(v.bandwidth / 1000) if v.bandwidth else None),
+                    "size": m.get("size"),
+                    "measured": bool(m),
+                    "master_height": v.height,
+                    "url": v.url,
                 }
             )
+        formats.sort(key=lambda f: f["height"] or 0)
     except KrmzyError as exc:
         raise FetchError(f"{type(exc).__name__}: {exc}") from exc
     finally:

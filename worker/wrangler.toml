@@ -1,10 +1,5 @@
 # Front door for @DowUplBot. No secrets live here: the bot token, the webhook
 # secret and the GitHub token are Worker secrets set with `wrangler secret put`.
-#
-# There is no Durable Object any more. The queue, the job state and every
-# Telegram edit moved into the GitHub Actions run (see .github/workflows/fetch.yml),
-# so this Worker holds only KV: update dedupe, per-user language, and one entry
-# per job that a button tap needs to resolve.
 name = "dowupl"
 main = "index.js"
 compatibility_date = "2026-11-01"
@@ -12,6 +7,14 @@ compatibility_date = "2026-11-01"
 [[kv_namespaces]]
 binding = "DOWUPL_KV"
 id = "857d8e5acdb441deadd29b508aaf594d"
+
+[[durable_objects.bindings]]
+name = "JOBS"
+class_name = "JobQueue"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["JobQueue"]
 
 [vars]
 GITHUB_REPO = "Ahmd3301/dowupl"

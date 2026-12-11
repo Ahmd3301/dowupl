@@ -13,7 +13,7 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 | Platform | Site layer | Stream | Download | Verdict |
 | --- | --- | --- | --- | --- |
 | Krmzy | works | works | works | the only platform verified end to end |
-| Majed Koora | works | not observed yet | not run | the API only exposes `watch_url` once a match kicks off |
+| Majed Koora | works | **no stream exists** | n/a | live scores only: a match went live and finished without ever publishing a `watch_url` |
 | TopCinema | works | blocked | not run | 5 servers resolve to iframes; 2 embeds answer 403 Cloudflare, 3 return no manifest |
 | FaselHD (`faselhd.cc`) | blocked | n/a | n/a | every content path answers 403 `cf-mitigated: challenge`; Playwright never gets a `cf_clearance` cookie |
 | `fasselhd.com` | dead | n/a | n/a | a different site: single-page shell over a JSON API whose upstream panel returns 404 |
@@ -21,7 +21,7 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 
 **Krmzy.** Episode `حيث تشرق الشمس الحلقة 12`, duration 8718.367s. Four servers: Arab HD and Turk resolve; `express` is a bare token and ok.ru returns no manifest, both reported as named errors. Arab HD exposes 4 variants (360p 327147 bps, 480p 547119, 720p 1280454, 1080p 3525228), Turk 2 (360p, 480p). Downloads verified with ffprobe: 720p 120s = 23,833,278 B, h264 1280x720, aac stereo, 120.033s; 360p 600s = 28,552,485 B, h264 640x360, aac mono, 600.033s. `python -m yt_dlp -F` lists all four with size estimates.
 
-**Majed Koora.** Host `majed-koora.site`, `/api/matches` works with the Riyadh-date fix. `resolve` fails honestly before kickoff ("no stream yet, state=upcoming") because the API leaves `watch_url` empty until a match goes live. The stream path is therefore unverified.
+**Majed Koora - conclusion (11 Dec 2026): no downloadable stream.** Host `majed-koora.site` and `/api/matches` work with the Riyadh-date fix, but the API never publishes `watch_url`. Checked across a full match day: 11 matches at 14:10, one of them live at 15:00 (5970222, القادسية vs الفتح, 14:40 kickoff), and the same match after it finished - every check returned `watch_ready=false, watch_available=false, watch_url` absent. It is a live-scores site, not a stream source. Do not build an extractor on it without new evidence that the field exists.
 
 **TopCinema.** `topcinema.io` answers 403 challenge; `topcinema.cam` chains through two hosts to `topcineema.com`. Series, seasons, episodes, the five servers and the `Server.php` POST all work. The embeds do not: VideoTube (`down.vidtube.one`) and UpDown (`updown.cam`) answer 403 with a Cloudflare challenge, Doodstream and Mixdrop answer 200 with no manifest, Streamtape answers 404.
 
@@ -29,78 +29,7 @@ Numbers below come from live runs of this code, not from the Kotlin and not from
 
 **EgyDead.** Eight hosts tried (`tv11.egydead.live`, `egy-dead.name`, `egydead.cam/.plus/.one/.meme/.live`, `www.egydead.live`), all 403 challenge. No open host was found on Telegram either.
 
-**Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
-
-## How a request flows
-
-```
-Telegram -> Worker (webhook) -> repository_dispatch -> GitHub Actions run -> Telegram
-```
-
-The Worker answers the update, sends the "processing" message, keeps
-`job:<id> -> {url, chat_id, message_id, lang}` in KV and dispatches. It never
-learns the outcome: there is no queue, no Durable Object, no callback endpoint,
-and no secret shared with the runner.
-
-The Actions run owns the message from then on. It edits in the probe result and
-the quality buttons, then the download bar, then the upload state, then done or
-failed. Its last step posts "failed" if the run died before saying anything, so a
-dead run never leaves a stuck message.
-
-**Two requests from the same user are two independent runs.** There is no queue:
-both download and upload at the same time, each editing its own message. That is
-the trade the refactor made - the old Durable Object serialised them and could
-report progress back to the Worker, and both of those are gone on purpose.
-
-A quality tap arrives at the Worker as a `callback_query`. The Worker answers it,
-reads the job from KV and dispatches a download run carrying the chosen height.
-An episode tap dispatches a probe run with `episode_index`, so the Worker never
-holds the episode list.
-
-## File sizes are measured, not claimed
-
-The quality buttons show the size the delivered file will have, and it is within
-a few tenths of a percent:
-
-| Rung | Button said | File that arrived | Error |
-| --- | --- | --- | --- |
-| 360p | 316,822,101 | 317,699,655 | -0.28% |
-| 720p | 1,214,372,074 | 1,214,320,117 | +0.004% |
-
-Three things are involved and only one of them is trustworthy:
-
-1. The master playlist's `BANDWIDTH` is the encoder's claim. It was 12-30% below
-   what arrived, which is what the old estimate used.
-2. The sum of every segment's own `Content-Length` (one HEAD per segment, 872 of
-   them, 12 at a time) is exact for the transport but not for the file: ffmpeg
-   remuxes TS into MP4 and drops container overhead.
-3. So the remux ratio is measured, not assumed. Three four-segment windows (a
-   sixth, a half and five sixths of the way in) are remuxed with the exact
-   ffmpeg command the download uses; the byte-weighted ratio is applied to the
-   whole playlist. The ratio really does vary with the content - the same 360p
-   rung measured 0.899 to 0.945 across six windows - so one window is not enough
-   and the tail of a playlist is not representative.
-
-The same window gives the real resolution, which the ladder's `RESOLUTION`
-attribute has been wrong about: the rung labelled 1080p delivered 1280x720.
-Measuring costs about 40s per probe (3 rungs, 2,616 HEADs, 12 segments remuxed).
-
-## Deploy
-
-```bash
-export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=030186fe84be4761d5dbba6592bf00b3
-cd worker && npx wrangler deploy
-```
-
-Worker secrets: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_SECRET` (the webhook's
-`secret_token`), `GITHUB_TOKEN` (repo + workflow scope). Action secrets:
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`.
-
-The Durable Object is gone. Cloudflare refuses to drop a class that existing
-Durable Objects depend on, so the sequence was: deploy with the class still
-exported and the binding removed, delete the `dowupl_JobQueue` namespace through
-the API, then deploy with the class gone. Do not add a `deleted_classes`
-migration without doing it in that order - wrangler rejects it.
+**Not built yet:** the Cloudflare Worker, the Telegram bot, the Actions workflow. **Known gaps:** Majed's stream, an EgyDead/FaselHD path that needs a non-datacenter egress, and a player-side extractor for Doodstream, Mixdrop and Streamtape.
 
 ## This repo is public
 
