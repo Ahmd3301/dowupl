@@ -13,12 +13,6 @@ compatibility_date = "2026-11-01"
 binding = "DOWUPL_KV"
 id = "857d8e5acdb441deadd29b508aaf594d"
 
-# v1 created the JobQueue class; v2 deletes it. The binding is gone too, so the
-# next deploy removes the namespace along with the code.
-[[migrations]]
-tag = "v2"
-deleted_classes = ["JobQueue"]
-
 [vars]
 GITHUB_REPO = "Ahmd3301/dowupl"
 
