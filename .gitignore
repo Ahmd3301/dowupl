@@ -1,0 +1,29 @@
+# download output and caches
+out/
+.cache/
+*.mp4
+*.mkv
+*.ts
+*.m4a
+*.part
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# never commit credentials or session material
+.env
+.env.*
+*.token
+*.secret
+*.key
+cookies.txt
+*cookies*.json
+*_cookies.json
+wrangler.toml
+.dev.vars
