@@ -226,11 +226,11 @@ def _episode_rows(job: Job, urls: List[str]) -> List[List[Dict[str, str]]]:
 # ---------------------------------------------------------------- probe
 def _probe(job: Job, bot: Bot) -> int:
     platform = platform_for(job.url)
-    if platform != "krmzy":
+    if platform not in ("krmzy", "topcinema"):
         raise NotSupported(f"{platform}: no probe path is wired up yet")
 
     target = job.url
-    if is_series(job.url):
+    if platform == "krmzy" and is_series(job.url):
         session = KrmzySession()
         try:
             ext = Krmzy(session)
@@ -281,11 +281,8 @@ def _probe(job: Job, bot: Bot) -> int:
 
 
 # ---------------------------------------------------------------- download
-def _download(job: Job, bot: Bot) -> int:
-    platform = platform_for(job.url)
-    if platform != "krmzy":
-        raise NotSupported(f"{platform}: no download path is wired up yet")
-
+def _resolve_krmzy(job: Job):
+    """(media url, referer, duration, title, label, adts) for a Krmzy link."""
     session = KrmzySession()
     try:
         ext = Krmzy(session)
@@ -307,22 +304,50 @@ def _download(job: Job, bot: Bot) -> int:
             title = ext.series_name(target)
         except Exception:  # noqa: BLE001
             title = "DowUpl"
-
         label = f"{chosen.height}p" if chosen.height else str(job.quality)
-        os.makedirs(job.out_dir, exist_ok=True)
-        out_path = os.path.join(job.out_dir, f"{job.id}.mp4")
-        head = t(job.lang, "downloading", quality=label)
-        bot.edit(head)
-        result = download(
-            chosen.url,
-            resolved.server.referer,
-            out_path,
-            ffmpeg=job.ffmpeg,
-            on_progress=lambda pct, size, speed, eta: bot.progress(head, pct, size, speed, eta),
-            duration=duration,
-        )
+        return chosen.url, resolved.server.referer, duration, title, label, True
     finally:
         session.close()
+
+
+def _resolve_topcinema(job: Job):
+    """(media url, referer, duration, title, label, adts) for a TopCinema link."""
+    from .fetch import _ffprobe_remote, topcinema_media
+
+    found = topcinema_media(job.url)
+    media = found["media"]
+    if media is None:
+        detail = "; ".join("%s: %s" % (a["server"], a["reason"]) for a in found["attempts"])
+        raise FetchError(f"no embed served a file ({detail})")
+    meta = _ffprobe_remote(media.url, media.referer, job.ffmpeg)
+    height = meta.get("height")
+    label = f"{height}p" if height else (job.quality or "mp4")
+    # A progressive MP4, not TS: no ADTS bitstream filter.
+    return media.url, media.referer, meta.get("duration_s"), found.get("title") or "DowUpl", label, False
+
+
+def _download(job: Job, bot: Bot) -> int:
+    platform = platform_for(job.url)
+    if platform == "krmzy":
+        media_url, referer, duration, title, label, adts = _resolve_krmzy(job)
+    elif platform == "topcinema":
+        media_url, referer, duration, title, label, adts = _resolve_topcinema(job)
+    else:
+        raise NotSupported(f"{platform}: no download path is wired up yet")
+
+    os.makedirs(job.out_dir, exist_ok=True)
+    out_path = os.path.join(job.out_dir, f"{job.id}.mp4")
+    head = t(job.lang, "downloading", quality=label)
+    bot.edit(head)
+    result = download(
+        media_url,
+        referer,
+        out_path,
+        ffmpeg=job.ffmpeg,
+        on_progress=lambda pct, size, speed, eta: bot.progress(head, pct, size, speed, eta),
+        duration=duration,
+        adts=adts,
+    )
 
     if not result["ok"]:
         raise RuntimeError("the download produced no file")

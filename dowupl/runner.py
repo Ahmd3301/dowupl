@@ -36,15 +36,19 @@ def download(
     duration: Optional[float] = None,
     interval_s: int = 5,
     user_agent: str = UA,
+    adts: bool = True,
 ) -> Dict[str, Any]:
     """Remux one HLS variant to a local file, reporting progress as it goes."""
     headers = f"User-Agent: {user_agent}\r\nReferer: {referer}\r\n"
     cmd = [
         ffmpeg, "-y", "-loglevel", "error", "-nostats",
         "-headers", headers, "-i", variant_url,
-        "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
-        "-progress", "pipe:1", out_path,
+        "-c", "copy",
     ]
+    if adts:
+        # TS carries ADTS audio; a progressive MP4 must not be run through it.
+        cmd += ["-bsf:a", "aac_adtstoasc"]
+    cmd += ["-movflags", "+faststart", "-progress", "pipe:1", out_path]
     started = time.time()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     last_post = 0.0

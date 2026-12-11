@@ -15,8 +15,10 @@ for the audio track of the best variant on its own.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -42,7 +44,7 @@ def platform_for(url: str) -> str:
         return "krmzy"
     if "majed-koora" in host:
         return "majed"
-    if "topcinem" in host:
+    if "topcin" in host:
         return "topcinema"
     if "faselhd" in host:
         return "faselhd"
@@ -98,6 +100,8 @@ def fetch(
 ) -> Dict[str, Any]:
     """Resolve, download and verify one URL. Returns the result dict."""
     platform = platform_for(url)
+    if platform == "topcinema":
+        return _fetch_topcinema(url, out_dir, name, ffmpeg, timeout_s)
     if platform != "krmzy":
         raise NotSupported(
             f"{platform}: the site layer is ported but no download path is wired up "
@@ -180,6 +184,131 @@ def _og_image(html: str) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------- topcinema
+def topcinema_media(url: str) -> Dict[str, Any]:
+    """A TopCinema watch page -> the one embed that actually serves a file.
+
+    Returns the media, the title, and every server's attempt so a failure can
+    name which embeds are gated instead of saying "not supported".
+    """
+    from .net import Fetcher, Session
+    from .topcinema import TopCinema, nav_headers, resolve_media
+
+    session = Session()
+    try:
+        tc = TopCinema(Fetcher(session), base=TopCinema.resolve_base(session)["base"])
+        watch = tc.watch_url(url)
+        media, attempts = resolve_media(tc, watch)
+        title = None
+        try:
+            title = tc.parse_name(tc.fetcher.get(watch, nav_headers(watch)))
+        except Exception:  # noqa: BLE001 - a missing title must not fail the probe
+            title = None
+    finally:
+        session.close()
+    return {
+        "watch": watch,
+        "title": title,
+        "media": media,
+        "attempts": [a.as_dict() for a in attempts],
+    }
+
+
+def _ffprobe_remote(url: str, referer: str, ffmpeg: str = "ffmpeg") -> Dict[str, Any]:
+    """Read the real resolution and duration straight off a remote media file."""
+    from .topcinema import UA
+
+    ffprobe = os.path.join(os.path.dirname(ffmpeg), "ffprobe") if os.path.dirname(ffmpeg) else "ffprobe"
+    if not os.path.exists(ffprobe):
+        ffprobe = "ffprobe"
+    headers = "User-Agent: %s\r\nReferer: %s\r\n" % (UA, referer)
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+             "-headers", headers, "-i", url],
+            capture_output=True, text=True, timeout=120,
+        )
+        data = json.loads(proc.stdout or "{}")
+    except Exception:  # noqa: BLE001
+        return {}
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    fmt = data.get("format") or {}
+    return {
+        "width": video.get("width"),
+        "height": video.get("height"),
+        "duration_s": float(fmt.get("duration") or 0) or None,
+        "bit_rate": int(fmt.get("bit_rate") or 0) or None,
+    }
+
+
+def _probe_topcinema(url: str, ffmpeg: str) -> Dict[str, Any]:
+    found = topcinema_media(url)
+    media = found["media"]
+    if media is None:
+        detail = "; ".join("%s: %s" % (a["server"], a["reason"]) for a in found["attempts"]) or "no servers"
+        raise FetchError("no embed served a file (%s)" % detail)
+    meta = _ffprobe_remote(media.url, media.referer, ffmpeg)
+    return {
+        "ok": True,
+        "platform": "topcinema",
+        "title": found["title"],
+        "duration_s": meta.get("duration_s"),
+        "thumbnail": None,
+        "server": media.server,
+        "formats": [
+            {
+                "height": meta.get("height"),
+                "width": meta.get("width"),
+                "ext": "mp4",
+                "tbr": round(meta["bit_rate"] / 1000) if meta.get("bit_rate") else None,
+                "size": media.size,
+                "size_source": "content-range",
+                "segments": 1,
+            }
+        ],
+        "attempts": found["attempts"],
+    }
+
+
+def _fetch_topcinema(url: str, out_dir: str, name: Optional[str], ffmpeg: str, timeout_s: int) -> Dict[str, Any]:
+    from .runner import download
+
+    found = topcinema_media(url)
+    media = found["media"]
+    if media is None:
+        detail = "; ".join("%s: %s" % (a["server"], a["reason"]) for a in found["attempts"]) or "no servers"
+        raise FetchError("no embed served a file (%s)" % detail)
+    meta = _ffprobe_remote(media.url, media.referer, ffmpeg)
+    stem = _safe_stem(name or "topcinema-%sp" % (meta.get("height") or "best"))
+    out_path = os.path.join(out_dir, stem + ".mp4")
+    result = download(
+        media.url, media.referer, out_path, ffmpeg=ffmpeg,
+        duration=meta.get("duration_s"), adts=False,
+    )
+    if not result.get("bytes"):
+        raise FetchError("the download produced no file")
+    probe_meta = result.get("ffprobe") or {}
+    video = probe_meta.get("video") or {}
+    audio = probe_meta.get("audio") or {}
+    return {
+        "ok": result.get("returncode") == 0,
+        "platform": "topcinema",
+        "title": found["title"],
+        "server": media.server,
+        "quality": "%sp" % (video.get("height") or meta.get("height")),
+        "path": result.get("path"),
+        "bytes": result.get("bytes", 0),
+        "elapsed_s": result.get("elapsed_s"),
+        "duration_s": probe_meta.get("duration_s") or meta.get("duration_s"),
+        "bit_rate": probe_meta.get("bit_rate"),
+        "video": {"codec": video.get("codec"), "width": video.get("width"), "height": video.get("height")},
+        "audio": {"codec": audio.get("codec"), "channels": audio.get("channels")},
+        "stderr_tail": result.get("stderr_tail"),
+        "attempts": found["attempts"],
+    }
+
+
 def probe(url: str, ffmpeg: str = "ffmpeg") -> Dict[str, Any]:
     """What the bot needs to render the quality buttons: title, duration, poster, formats.
 
@@ -188,6 +317,8 @@ def probe(url: str, ffmpeg: str = "ffmpeg") -> Dict[str, Any]:
     the master playlist's claimed bandwidth.
     """
     platform = platform_for(url)
+    if platform == "topcinema":
+        return _probe_topcinema(url, ffmpeg)
     if platform != "krmzy":
         raise NotSupported(
             f"{platform}: no probe path is wired up yet (see README status)"

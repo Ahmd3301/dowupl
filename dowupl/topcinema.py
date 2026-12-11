@@ -324,3 +324,177 @@ class TopCinema:
             m3u8_hits=len(re.findall(r"\.m3u8", body)),
             bytes=len(body),
         )
+
+
+# ---------------------------------------------------------------- media
+# The site layer resolves to five embeds. Measured on 2026-12-11 from this
+# sandbox (a datacenter IP), with the same watch page:
+#
+#   VideoTube  down.vidtube.one   403 Cloudflare "Just a moment"
+#   UpDown     updown.cam         403 Cloudflare "Just a moment"
+#   Doodstream d0o0d.com -> playmogo.com   200, but the player needs a Cloudflare
+#                                 Turnstile token (`/dood?op=validate&gc_response=`)
+#                                 before it will serve any source at all
+#   Streamtape streamtape.cc      404 for this episode
+#   Mixdrop    mixdrop.ps -> mxdrop.click  200, one packed block, and the unpacked
+#                                 `MDCore.wurl` is a progressive MP4 on
+#                                 mxcontent.net that answers 206 video/mp4
+#
+# So Mixdrop is the one embed that serves media here, and it serves a single
+# progressive MP4 rather than an HLS ladder.
+
+RX_PACKER = re.compile(
+    r"eval\(function\(p,a,c,k,e,d\)\{(.*?)\}\('((?:\\.|[^'])*)',(\d+),(\d+),'((?:\\.|[^'])*)'\.split\('\|'\)",
+    re.S,
+)
+RX_MD_WURL = re.compile(r'MDCore\.wurl="([^"]+)"')
+RX_TURNSTILE = re.compile(r"turnstile\.render|challenges\.cloudflare\.com", re.I)
+_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def _unbase(value: int, base: int) -> str:
+    if value == 0:
+        return "0"
+    out = ""
+    while value:
+        out = _DIGITS[value % base] + out
+        value //= base
+    return out
+
+
+def unpack_packer(payload: str, radix: int, count: int, words: str) -> str:
+    """Dean Edwards' packer, unwrapped: the inverse of eval(function(p,a,c,k,e,d))."""
+    table = words.split("|")
+    for i in range(count - 1, -1, -1):
+        if i < len(table) and table[i]:
+            payload = re.sub(
+                r"\b" + re.escape(_unbase(i, radix)) + r"\b",
+                lambda _m, value=table[i]: value,
+                payload,
+            )
+    return payload
+
+
+@dataclass
+class Media:
+    """One playable file behind a TopCinema watch page."""
+
+    server: str
+    url: str
+    referer: str
+    size: Optional[int] = None
+    kind: str = "mp4"
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "server": self.server,
+            "url": self.url,
+            "referer": self.referer,
+            "size": self.size,
+            "kind": self.kind,
+        }
+
+
+@dataclass
+class Attempt:
+    server: str
+    iframe: str = ""
+    final: str = ""
+    status: int = 0
+    reason: str = ""
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "server": self.server,
+            "iframe": self.iframe,
+            "final": self.final,
+            "status": self.status,
+            "reason": self.reason,
+        }
+
+
+def _follow(session: Session, url: str, referer: str, max_hops: int = 6):
+    """Follow the embed's redirect chain by hand: the Session never does."""
+    current = url
+    resp = session.get(current, headers=nav_headers(referer))
+    hops = 0
+    while resp.location and resp.status in (301, 302, 303, 307, 308) and hops < max_hops:
+        current = resp.location
+        resp = session.get(current, headers=nav_headers(referer))
+        hops += 1
+    return current, resp
+
+
+def _content_length(session: Session, url: str, referer: str) -> Optional[int]:
+    """Exact byte count of a media file from a one-byte ranged request."""
+    headers = dict(nav_headers(referer))
+    headers["Range"] = "bytes=0-0"
+    resp = session.request("GET", url, headers=headers)
+    total = (resp.headers.get("content-range") or "").rsplit("/", 1)[-1].strip()
+    if total.isdigit():
+        return int(total)
+    length = (resp.headers.get("content-length") or "").strip()
+    return int(length) if length.isdigit() and resp.status == 200 else None
+
+
+def _mixdrop_media(session: Session, iframe: str, watch_url: str) -> tuple:
+    final, resp = _follow(session, iframe, watch_url)
+    attempt = Attempt(server="Mixdrop", iframe=iframe, final=final, status=resp.status)
+    if resp.status != 200:
+        attempt.reason = f"http-{resp.status}"
+        return None, attempt
+    packed = RX_PACKER.findall(resp.body)
+    if not packed:
+        attempt.reason = "no packed block on the page"
+        return None, attempt
+    for _inner, payload, radix, count, words in packed:
+        try:
+            decoded = unpack_packer(payload, int(radix), int(count), words)
+        except (ValueError, re.error):
+            continue
+        match = RX_MD_WURL.search(decoded)
+        if not match:
+            continue
+        url = match.group(1)
+        if url.startswith("//"):
+            url = "https:" + url
+        attempt.reason = "ok"
+        return Media(server="Mixdrop", url=url, referer=final,
+                     size=_content_length(session, url, final)), attempt
+    attempt.reason = "packed block carried no MDCore.wurl"
+    return None, attempt
+
+
+def resolve_media(tc: "TopCinema", watch_url: str) -> tuple:
+    """Every server on the watch page, and the first one that serves a file.
+
+    Returns (Media or None, list of Attempt). The attempts are the evidence: a
+    caller can say which embeds are gated instead of reporting a bare failure.
+    """
+    session = tc.fetcher.session
+    attempts: List[Attempt] = []
+    servers = tc.servers(watch_url)
+    ordered = sorted(servers, key=lambda s: 0 if "mixdrop" in s.name.lower() else 1)
+    for server in ordered:
+        iframe = tc.resolve_iframe(watch_url, server)
+        if not iframe:
+            attempts.append(Attempt(server=server.name, reason="Server.php returned no iframe"))
+            continue
+        if "mixdrop" in server.name.lower():
+            media, attempt = _mixdrop_media(session, iframe, watch_url)
+        else:
+            final, resp = _follow(session, iframe, watch_url)
+            attempt = Attempt(server=server.name, iframe=iframe, final=final, status=resp.status)
+            if resp.cf_mitigated or "Just a moment" in resp.body:
+                attempt.reason = "cloudflare-challenge"
+            elif RX_TURNSTILE.search(resp.body):
+                attempt.reason = "turnstile-captcha (the player has no source until it is solved)"
+            elif resp.status == 404:
+                attempt.reason = "not-found (the host has no file for this episode)"
+            else:
+                attempt.reason = f"no media in the page (http-{resp.status})"
+            media = None
+        attempts.append(attempt)
+        if media is not None:
+            return media, attempts
+    return None, attempts

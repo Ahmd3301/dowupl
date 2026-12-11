@@ -12,7 +12,7 @@
 
 import { t } from "./strings.js";
 
-const SUPPORTED_HOSTS = ["krmzy"];
+const SUPPORTED_HOSTS = ["krmzy", "topcin"];
 const DEDUPE_TTL = 60 * 15;
 const LANG_TTL = 60 * 60 * 24 * 365;
 const JOB_TTL = 60 * 60 * 24;
