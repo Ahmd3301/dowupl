@@ -151,6 +151,8 @@ jobs:
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # Only set for a test that needs to exercise the split path.
+          SPLIT_CAP_MB: ${{ github.event.client_payload.split_cap_mb }}
         run: |
           set -euo pipefail
           python -m dowupl.cli download-job --url "$URL" --quality "$QUALITY" \

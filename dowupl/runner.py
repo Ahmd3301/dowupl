@@ -223,12 +223,24 @@ def make_thumb(path: str, duration: float, out_dir: str, ffmpeg: str) -> Optiona
     return None
 
 
+def _cap() -> int:
+    """Telegram's 2GB wall, or a smaller cap for exercising the split path."""
+    raw = os.environ.get("SPLIT_CAP_MB")
+    if raw:
+        try:
+            return int(float(raw) * 1024 * 1024)
+        except ValueError:
+            pass
+    return UPLOAD_CAP
+
+
 def plan_parts(size: int, duration: float) -> List[Dict[str, float]]:
     """Split by time, not bytes: each part must be independently playable."""
-    if size <= UPLOAD_CAP or not duration:
+    cap = _cap()
+    if size <= cap or not duration:
         return [{"index": 1, "start": 0.0, "length": duration or 0.0}]
-    count = int(size // UPLOAD_CAP) + 1
-    while count * UPLOAD_CAP < size:
+    count = int(size // cap) + 1
+    while count * cap < size:
         count += 1
     seg = duration / count
     return [{"index": i + 1, "start": round(i * seg, 3), "length": round(seg, 3)} for i in range(count)]
