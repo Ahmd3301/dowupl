@@ -254,9 +254,13 @@ export class JobQueue {
       return `${head}\n${bar(p.pct)} ${p.pct}%${bits ? "\n" + bits : ""}`;
     }
     if (state === "uploading") {
+      // tdlight exposes no upload progress, so this is deliberately a state,
+      // not a percentage: an honest "uploading" beats a bar stuck at 0%.
       const head = t(lang, "uploading");
-      if (p.pct === undefined) return head;
-      return `${head}\n${bar(p.pct)} ${p.pct}%${p.size ? "\n" + fmtBytes(p.size) : ""}`;
+      const bits = [fmtBytes(job.bytes), job.parts > 1 ? `${job.part || 1}/${job.parts}` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      return bits ? `${head}\n${bits}` : head;
     }
     if (state === "done") {
       return t(lang, "done", { quality: job.quality || "", size: fmtBytes(job.bytes) });

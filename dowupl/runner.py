@@ -370,14 +370,6 @@ def upload(
                     chunk = self.f.read(n)
                     if chunk:
                         state["sent"] += len(chunk)
-                        now = time.time()
-                        if now - state["last_post"] >= interval_s and size:
-                            state["last_post"] = now
-                            done = min(1.0, self.offset / size)
-                            self.offset += len(chunk)
-                            reporter.progress("uploading", ((i - 1) + done) * 100 / total, size=size)
-                        else:
-                            self.offset += len(chunk)
                         return chunk
                     self.f.close()
                     self.f = None
@@ -387,6 +379,12 @@ def upload(
             def close(self) -> None:
                 if self.f:
                     self.f.close()
+
+        # No percentage: the local Bot API gives no upload progress. The body
+        # reaches tdlight in about two seconds; tdlight then spends the rest of
+        # the time uploading to Telegram, where we cannot see inside. An honest
+        # indeterminate state beats a bar that sits at 0% and then jumps.
+        reporter.post("uploading", {"bytes": size, "part": i, "parts": total, "progress": {}})
 
         body = Body()
         conn = http.client.HTTPConnection(host, port, timeout=1800)
