@@ -263,7 +263,7 @@ def _episode_by_number(ext: Any, series_url: str, number: int) -> str:
 # ---------------------------------------------------------------- probe
 def _probe(job: Job, bot: Bot) -> int:
     platform = platform_for(job.url)
-    if platform not in ("krmzy", "topcinema"):
+    if platform not in ("krmzy", "topcinema", "generic"):
         raise NotSupported(f"{platform}: no probe path is wired up yet")
 
     target = job.url
@@ -291,16 +291,16 @@ def _probe(job: Job, bot: Bot) -> int:
         part for part in (data.get("title"), fmt_duration(data.get("duration_s"))) if part
     )
     suffix = "" if job.episode is None else f":{job.episode}"
-    row = [
-        {
-            "text": f"{f['height']}p · {fmt_bytes(f['size'])}",
-            "callback_data": f"q:{job.id}:{f['height']}{suffix}",
-        }
-        for f in formats
-        if f.get("height")
-    ]
+    row = []
+    for f in formats:
+        height = f.get("height") or 0
+        size = fmt_bytes(f.get("size"))
+        text = f"{height}p" if height else (f.get("ext") or "file")
+        if size:
+            text += f" · {size}"
+        row.append({"text": text, "callback_data": f"q:{job.id}:{height}{suffix}"})
     if not row:
-        raise FetchError("no variant reported a height")
+        raise FetchError("the probe listed no format")
     bot.edit(f"{head}\n\n{t(job.lang, 'choose_quality')}", [row])
     print(json.dumps({
         "probe_ok": True,
@@ -356,29 +356,8 @@ def _resolve_topcinema(job: Job):
     return media.url, media.referer, meta.get("duration_s"), found.get("title") or "DowUpl", label, False
 
 
-def _download(job: Job, bot: Bot) -> int:
-    platform = platform_for(job.url)
-    if platform == "krmzy":
-        media_url, referer, duration, title, label, adts = _resolve_krmzy(job)
-    elif platform == "topcinema":
-        media_url, referer, duration, title, label, adts = _resolve_topcinema(job)
-    else:
-        raise NotSupported(f"{platform}: no download path is wired up yet")
-
-    os.makedirs(job.out_dir, exist_ok=True)
-    out_path = os.path.join(job.out_dir, f"{job.id}.mp4")
-    head = t(job.lang, "downloading", quality=label)
-    bot.edit(head)
-    result = download(
-        media_url,
-        referer,
-        out_path,
-        ffmpeg=job.ffmpeg,
-        on_progress=lambda pct, size, speed, eta: bot.progress(head, pct, size, speed, eta),
-        duration=duration,
-        adts=adts,
-    )
-
+def _finish(job: Job, bot: Bot, label: str, result: Dict[str, Any], duration: Optional[float], title: str) -> int:
+    """Split if it is over the wall, upload through tdlight, say done."""
     if not result["ok"]:
         raise RuntimeError("the download produced no file")
 
@@ -432,6 +411,61 @@ def _download(job: Job, bot: Bot) -> int:
     bot.edit(t(job.lang, "done", quality=label, size=fmt_bytes(total_bytes)))
     _mark_terminal()
     return 0
+
+
+
+
+def _download_generic(job: Job, bot: Bot) -> int:
+    """Any other URL: yt-dlp picks the format and merges it, then the same tail."""
+    from . import generic
+    from .fetch import _height_from_quality
+
+    info = generic.probe(job.url)
+    height = _height_from_quality(job.quality or "best", info.get("formats") or [])
+    label = f"{height}p" if height else (info.get("server") or "file")
+    title = info.get("title") or "DowUpl"
+    duration = info.get("duration_s")
+    os.makedirs(job.out_dir, exist_ok=True)
+    out_path = os.path.join(job.out_dir, f"{job.id}.mp4")
+    head = t(job.lang, "downloading", quality=label)
+    bot.edit(head)
+    result = generic.download(
+        job.url,
+        height,
+        out_path,
+        ffmpeg=job.ffmpeg,
+        on_progress=lambda pct, size, speed, eta: bot.progress(head, pct, size, speed, eta),
+        duration=duration,
+    )
+    return _finish(job, bot, label, result, duration, title)
+
+
+def _download(job: Job, bot: Bot) -> int:
+    platform = platform_for(job.url)
+    if platform == "krmzy":
+        media_url, referer, duration, title, label, adts = _resolve_krmzy(job)
+    elif platform == "topcinema":
+        media_url, referer, duration, title, label, adts = _resolve_topcinema(job)
+    elif platform == "generic":
+        return _download_generic(job, bot)
+    else:
+        raise NotSupported(f"{platform}: no download path is wired up yet")
+
+    os.makedirs(job.out_dir, exist_ok=True)
+    out_path = os.path.join(job.out_dir, f"{job.id}.mp4")
+    head = t(job.lang, "downloading", quality=label)
+    bot.edit(head)
+    result = download(
+        media_url,
+        referer,
+        out_path,
+        ffmpeg=job.ffmpeg,
+        on_progress=lambda pct, size, speed, eta: bot.progress(head, pct, size, speed, eta),
+        duration=duration,
+        adts=adts,
+    )
+
+    return _finish(job, bot, label, result, duration, title)
 
 
 # ---------------------------------------------------------------- entry
