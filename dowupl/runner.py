@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
@@ -45,6 +46,13 @@ class Reporter:
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 r.read()
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode()[:200]
+            except Exception:
+                pass
+            print(f"progress post failed: HTTP {exc.code} {body}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001 - progress posts are best effort
             print(f"progress post failed: {type(exc).__name__}", file=sys.stderr)
 
@@ -97,7 +105,7 @@ def download(
             "-progress", "pipe:1", out_path,
         ]
         started = time.time()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         last_post = 0.0
         total_size = 0
         speed = ""
@@ -132,6 +140,9 @@ def download(
                     )
         proc.wait(timeout=60)
         elapsed = round(time.time() - started, 1)
+        err = (proc.stderr.read() or "").strip().splitlines()[-4:] if proc.stderr else []
+        if proc.returncode != 0:
+            print("ffmpeg: " + " | ".join(err), file=sys.stderr)
     finally:
         session.close()
 
@@ -146,6 +157,7 @@ def download(
         "title": title,
         "duration_s": duration,
         "ffprobe": probe,
+        "stderr_tail": err,
     }
 
 

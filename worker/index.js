@@ -146,7 +146,7 @@ async function handleCallback(env, cq) {
         op: "event",
         job_id: jobId,
         state: "downloading",
-        patch: { quality, download_dispatched: true, download_attempts: 1 },
+        patch: { quality },
       }),
     });
     const out = await res.json();
