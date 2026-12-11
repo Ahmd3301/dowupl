@@ -25,5 +25,4 @@ dist/
 cookies.txt
 *cookies*.json
 *_cookies.json
-wrangler.toml
 .dev.vars
