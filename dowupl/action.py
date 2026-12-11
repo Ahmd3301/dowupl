@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .fetch import FetchError, NotSupported, pick_variant, platform_for, probe
 from .krmzy import Krmzy, KrmzyError, KrmzySession
@@ -161,7 +161,7 @@ class Job:
     message_id: Optional[int]
     lang: str
     quality: Optional[str]
-    episode_index: Optional[int]
+    episode: Optional[int]
     token: str
     out_dir: str
     ffmpeg: str
@@ -180,7 +180,7 @@ def job_from_env(args: Any) -> Job:
     if not (job_id and url and chat_id and token):
         raise SystemExit("action-job needs JOB_ID, URL, CHAT_ID and TELEGRAM_BOT_TOKEN")
     raw_message = _env("MESSAGE_ID")
-    raw_episode = _env("EPISODE_INDEX")
+    raw_episode = _env("EPISODE")
     return Job(
         id=job_id,
         url=url,
@@ -188,7 +188,7 @@ def job_from_env(args: Any) -> Job:
         message_id=int(raw_message) if raw_message.isdigit() else None,
         lang=_env("LANG", "ar") or "ar",
         quality=_env("QUALITY") or None,
-        episode_index=int(raw_episode) if raw_episode.lstrip("-").isdigit() else None,
+        episode=int(raw_episode) if raw_episode.lstrip("-").isdigit() else None,
         token=token,
         out_dir=getattr(args, "out_dir", "/tmp/dowupl"),
         ffmpeg=getattr(args, "ffmpeg", "ffmpeg"),
@@ -212,15 +212,52 @@ def _mark_terminal() -> None:
         pass
 
 
+def _series_slug(series_url: str) -> str:
+    """The last path segment of a series URL, unquoted: the series' own name."""
+    try:
+        path = urlparse(series_url).path.rstrip("/")
+        return unquote(path.rsplit("/", 1)[-1])
+    except ValueError:
+        return ""
+
+
+def _own_episodes(ext: Any, series_url: str) -> List[str]:
+    """Only the episodes that belong to this series.
+
+    A series page also links episodes of other series (sidebars, "latest"), and
+    those used to be in the list. Every candidate has to carry this series' slug
+    in its own URL, which is how the site builds an episode link.
+    """
+    from .krmzy import episode_number
+
+    slug = _series_slug(series_url)
+    urls = ext.episodes(series_url)
+    own = [u for u in urls if slug and slug in unquote(u)]
+    if not own:
+        raise KrmzyError("no episode of this series on its page")
+    return sorted(own, key=episode_number)
+
+
 def _episode_rows(job: Job, urls: List[str]) -> List[List[Dict[str, str]]]:
     from .krmzy import episode_number
 
     buttons: List[Dict[str, str]] = []
     for i, u in enumerate(urls):
         number = episode_number(u)
-        label = f"الحلقة {number}" if number else f"#{i + 1}"
-        buttons.append({"text": label, "callback_data": f"e:{job.id}:{i}"})
+        if not number:
+            continue
+        buttons.append({"text": f"الحلقة {number}", "callback_data": f"e:{job.id}:{number}"})
     return [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+
+
+def _episode_by_number(ext: Any, series_url: str, number: int) -> str:
+    """The exact episode the user pressed, or a named refusal."""
+    from .krmzy import episode_number
+
+    for url in _own_episodes(ext, series_url):
+        if episode_number(url) == number:
+            return url
+    raise KrmzyError(f"episode {number} is not on this series page any more")
 
 
 # ---------------------------------------------------------------- probe
@@ -234,18 +271,14 @@ def _probe(job: Job, bot: Bot) -> int:
         session = KrmzySession()
         try:
             ext = Krmzy(session)
-            urls = ext.episodes(job.url)
-            if not urls:
-                raise KrmzyError("the series page listed no episodes")
-            if job.episode_index is None:
+            urls = _own_episodes(ext, job.url)
+            if job.episode is None:
                 title = ext.series_name(job.url) or ""
                 bot.edit(f"{title}\n\n{t(job.lang, 'choose_episode')}", _episode_rows(job, urls))
                 print(json.dumps({"probe_ok": True, "menu": "episodes", "episodes": len(urls)}))
                 _mark_terminal()
                 return 0
-            if not 0 <= job.episode_index < len(urls):
-                raise KrmzyError(f"episode index {job.episode_index} is outside 0..{len(urls) - 1}")
-            target = urls[job.episode_index]
+            target = _episode_by_number(ext, job.url, job.episode)
         finally:
             session.close()
 
@@ -257,7 +290,7 @@ def _probe(job: Job, bot: Bot) -> int:
     head = "  ·  ".join(
         part for part in (data.get("title"), fmt_duration(data.get("duration_s"))) if part
     )
-    suffix = "" if job.episode_index is None else f":{job.episode_index}"
+    suffix = "" if job.episode is None else f":{job.episode}"
     row = [
         {
             "text": f"{f['height']}p · {fmt_bytes(f['size'])}",
@@ -287,11 +320,8 @@ def _resolve_krmzy(job: Job):
     try:
         ext = Krmzy(session)
         target = job.url
-        if is_series(job.url) and job.episode_index is not None:
-            urls = ext.episodes(job.url)
-            if not 0 <= job.episode_index < len(urls):
-                raise KrmzyError(f"episode index {job.episode_index} is outside 0..{len(urls) - 1}")
-            target = urls[job.episode_index]
+        if is_series(job.url) and job.episode is not None:
+            target = _episode_by_number(ext, job.url, job.episode)
         resolved = ext.resolve(target)
         chosen = pick_variant(resolved.variants, job.quality or "best")
         duration = resolved.duration
@@ -411,7 +441,7 @@ def run(args: Any) -> int:
     print(json.dumps({
         "job": job.id,
         "kind": "download" if job.quality else "probe",
-        "episode_index": job.episode_index,
+        "episode": job.episode,
     }))
     try:
         return _download(job, bot) if job.quality else _probe(job, bot)

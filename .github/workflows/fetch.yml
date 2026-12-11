@@ -61,7 +61,7 @@ jobs:
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           MESSAGE_ID: ${{ github.event.client_payload.message_id }}
           LANG: ${{ github.event.client_payload.lang }}
-          EPISODE_INDEX: ${{ github.event.client_payload.episode_index }}
+          EPISODE: ${{ github.event.client_payload.episode }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           DOWUPL_TERMINAL_FILE: /tmp/dowupl/terminal
         run: |
@@ -117,7 +117,7 @@ jobs:
           MESSAGE_ID: ${{ github.event.client_payload.message_id }}
           LANG: ${{ github.event.client_payload.lang }}
           QUALITY: ${{ github.event.client_payload.quality }}
-          EPISODE_INDEX: ${{ github.event.client_payload.episode_index }}
+          EPISODE: ${{ github.event.client_payload.episode }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           DOWUPL_TERMINAL_FILE: /tmp/dowupl/terminal
           # Only set for a test that needs to exercise the split path.

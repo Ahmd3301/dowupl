@@ -189,8 +189,12 @@ async function handleCallback(env, cq) {
     return { handled: "lang_callback", lang: langCode };
   }
 
-  // e:<job>:<episode index>   a tap on the episode menu
-  // q:<job>:<height>[:<ep>]   a tap on a quality button
+  // e:<job>:<episode number>  a tap on the episode menu
+  // q:<job>:<height>[:<num>]  a tap on a quality button
+  //
+  // The number, not a list index: the site adds episodes, and an index that
+  // shifts between rendering the menu and the tap would silently hand the user
+  // the episode next to the one they pressed.
   const [kind, jobId, arg, ep] = data.split(":");
   const job = await loadJob(env, jobId);
   if (!job) {
@@ -203,10 +207,10 @@ async function handleCallback(env, cq) {
   }
 
   const extra = {};
-  if (kind === "e") extra.episode_index = Number(arg);
+  if (kind === "e") extra.episode = Number(arg);
   if (kind === "q") {
     extra.quality = arg;
-    if (ep !== undefined && ep !== "") extra.episode_index = Number(ep);
+    if (ep !== undefined && ep !== "") extra.episode = Number(ep);
   }
   const status = await dispatch(env, kind === "q" ? "dowupl_download" : "dowupl_job", payloadFor(job, extra));
   if (!(status >= 200 && status < 300)) {
