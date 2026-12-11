@@ -51,7 +51,9 @@ class Reporter:
         )
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
-                r.read()
+                body_text = r.read().decode("utf-8", "replace")[:160]
+                if state == "uploading":
+                    print(f"post uploading -> {body_text}", file=sys.stderr)
         except urllib.error.HTTPError as exc:
             body = ""
             try:

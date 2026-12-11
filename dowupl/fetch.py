@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+from urllib.parse import urljoin
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -161,6 +163,77 @@ def fetch(
         "audio": {"codec": audio.get("codec"), "sample_rate": audio.get("sample_rate"),
                   "channels": audio.get("channels")},
         "stderr_tail": result.get("stderr_tail"),
+    }
+
+
+
+
+# ---------------------------------------------------------------- measuring
+def _playlist_segments(text: str, base: str) -> List[Dict[str, Any]]:
+    """EXTINF durations and segment URLs from a media playlist."""
+    out: List[Dict[str, Any]] = []
+    dur = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXTINF"):
+            try:
+                dur = float(line.split(":", 1)[1].split(",")[0])
+            except Exception:
+                dur = None
+        elif line and not line.startswith("#"):
+            out.append({"url": urljoin(base, line), "duration": dur})
+            dur = None
+    return out
+
+
+def measure_variant(session, variant_url: str, referer: str, ffmpeg: str, sample: int = 3) -> Dict[str, Any]:
+    """Real duration, real bitrate and real resolution for one variant.
+
+    The master's BANDWIDTH/RESOLUTION attributes are the encoder's claims and
+    were wrong here (a "1080p" rung delivered 1280x720), so this reads the media
+    playlist and measures actual segments instead.
+    """
+    code, body = session.get(variant_url, referer=referer)
+    if code != 200:
+        return {}
+    segs = _playlist_segments(body, variant_url)
+    if not segs:
+        return {}
+    total = sum(s["duration"] or 0 for s in segs)
+    got_bytes = 0
+    got_seconds = 0.0
+    for s in segs[:sample]:
+        c, chunk = session.get_raw(s["url"], referer=referer) if hasattr(session, "get_raw") else (0, b"")
+        if not c or not chunk:
+            continue
+        got_bytes += len(chunk)
+        got_seconds += s["duration"] or 0
+    bps = int(got_bytes / got_seconds) if got_seconds else 0
+
+    width = height = None
+    ffprobe = os.path.join(os.path.dirname(ffmpeg), "ffprobe") if os.path.dirname(ffmpeg) else "ffprobe"
+    if not os.path.exists(ffprobe):
+        ffprobe = "ffprobe"
+    try:
+        res = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height", "-of", "csv=p=0", segs[0]["url"]],
+            capture_output=True, text=True, timeout=60,
+        ).stdout.strip()
+        if res:
+            parts = res.split(",")
+            width, height = int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+
+    return {
+        "duration": total or None,
+        "bytes_per_second": bps,
+        "size": int(bps * total) if (bps and total) else None,
+        "width": width,
+        "height": height,
+        "measured_segments": min(sample, len(segs)),
+        "segments": len(segs),
     }
 
 
