@@ -127,6 +127,7 @@ export class JobQueue {
           job_id: job.id,
           url: job.url,
           chat_id: job.chat_id,
+          user_id: job.user_id,
           lang: job.lang,
         });
         if (status >= 200 && status < 300) {
