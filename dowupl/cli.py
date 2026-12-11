@@ -224,115 +224,11 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 3
 
 
-def cmd_series_job(args: argparse.Namespace) -> int:
-    import os
-
-    from .krmzy import Krmzy, KrmzySession, episode_number
-    from .runner import Reporter
-
-    job_id = os.environ.get("JOB_ID", "")
-    user_id = os.environ.get("USER_ID", "")
-    worker = os.environ.get("WORKER_URL", "")
-    secret = os.environ.get("ACTION_SECRET", "")
-    if not (job_id and user_id and worker and secret):
-        print("series-job needs JOB_ID, USER_ID, WORKER_URL and ACTION_SECRET", file=sys.stderr)
-        return 2
-    reporter = Reporter(worker, secret, job_id, user_id)
-
-    session = KrmzySession()
-    try:
-        ext = Krmzy(session)
-        title = ext.series_name(args.url)
-        urls = ext.episodes(args.url)
-    except Exception as exc:  # noqa: BLE001
-        reporter.post("failed")
-        print(f"series failed: {type(exc).__name__}", file=sys.stderr)
-        return 2
-    finally:
-        session.close()
-
-    episodes = []
-    for i, u in enumerate(urls):
-        n = episode_number(u)
-        episodes.append({"index": i, "label": f"الحلقة {n}" if n else f"#{i + 1}", "url": u})
-    reporter.post("series", {"title": title, "episodes": episodes})
-    print(json.dumps({"ok": True, "episodes": len(episodes), "title": title}, ensure_ascii=False))
-    return 0
-
-
-def cmd_download_job(args: argparse.Namespace) -> int:
-    import os
-    import time
-
-    from .runner import Reporter, download, make_thumb, plan_parts, split_file, upload
-
-    job_id = os.environ.get("JOB_ID", "")
-    user_id = os.environ.get("USER_ID", "")
-    worker = os.environ.get("WORKER_URL", "")
-    secret = os.environ.get("ACTION_SECRET", "")
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat_id = os.environ.get("CHAT_ID", user_id)
-    if not (job_id and user_id and worker and secret):
-        print("download-job needs JOB_ID, USER_ID, WORKER_URL and ACTION_SECRET", file=sys.stderr)
-        return 2
-
-    reporter = Reporter(worker, secret, job_id, user_id)
-    os.makedirs(args.out_dir, exist_ok=True)
-    out_path = os.path.join(args.out_dir, f"{job_id}.mp4")
-    try:
-        result = download(args.url, args.quality, out_path, args.ffmpeg, reporter)
-    except Exception as exc:  # noqa: BLE001 - every failure must reach the user
-        reporter.post("failed")
-        print(f"download failed: {type(exc).__name__}", file=sys.stderr)
-        return 2
-
-    if not result["ok"]:
-        reporter.post("failed")
-        print("download produced no file", file=sys.stderr)
-        return 2
-
-    parts = plan_parts(result["bytes"], result["duration_s"] or 0)
-    reporter.post("uploading", {"progress": {"pct": 0}, "bytes": result["bytes"]})
-    files = split_file(out_path, parts, args.out_dir, args.ffmpeg)
-    if not files:
-        reporter.post("failed")
-        print("split produced no parts", file=sys.stderr)
-        return 2
-
-    probe = result.get("ffprobe") or {}
-    meta = {
-        "duration": probe.get("duration_s") or result.get("duration_s"),
-        "width": (probe.get("video") or {}).get("width"),
-        "height": (probe.get("video") or {}).get("height"),
-    }
-    thumbs = [make_thumb(f, meta.get("duration") or 0, args.out_dir, args.ffmpeg) for f in files]
-    started = time.time()
-    results = upload(
-        files, chat_id, result["title"], token, reporter,
-        base_url=args.td, meta=meta, thumbs=thumbs,
-        audio_only=(args.quality or "").lower() == "audio",
-    )
-    upload_s = time.time() - started
-    sent_bytes = sum(r["bytes"] for r in results if r.get("ok"))
-    print(json.dumps({
-        "upload_seconds": round(upload_s, 1),
-        "upload_mb_s": round(sent_bytes / upload_s / 1048576, 2) if upload_s else None,
-    }))
-    ok = all(r["ok"] for r in results)
-    if ok:
-        reporter.post("done", {"bytes": result["bytes"], "parts": len(results)})
-    else:
-        reporter.post("failed", {"parts": len(results)})
-    print(json.dumps({"ok": ok, "parts": len(results), "bytes": result["bytes"],
-                      "elapsed_s": result["elapsed_s"], "height": result["height"]}))
-    return 0 if ok else 3
-
-
 def cmd_probe_job(args: argparse.Namespace) -> int:
     from .fetch import FetchError, probe
 
     try:
-        result = probe(args.url)
+        result = probe(args.url, args.ffmpeg)
     except FetchError as exc:
         payload = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
         print(json.dumps(payload, ensure_ascii=False))
@@ -415,6 +311,19 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     return 0 if all(r["ok"] for r in results) else 1
 
 
+# ---------------------------------------------------------------- action
+def cmd_action_job(args: argparse.Namespace) -> int:
+    from .action import run
+
+    return run(args)
+
+
+def cmd_action_fail(args: argparse.Namespace) -> int:
+    from .action import fail_if_unfinished
+
+    return fail_if_unfinished(args)
+
+
 # ---------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dowupl", description="DowUpl extraction core (Vplyr port)")
@@ -454,20 +363,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_probe)
 
-    sp = sub.add_parser("series-job", help="resolve a series page to its episode list")
-    sp.add_argument("--url", required=True)
-    sp.set_defaults(func=cmd_series_job)
-
-    sp = sub.add_parser("download-job", help="download, split if needed, upload through tdlight")
-    sp.add_argument("--url", required=True)
-    sp.add_argument("--quality", default="720")
+    sp = sub.add_parser("action-job", help="the Actions body: probe or download one job, edit the message")
     sp.add_argument("--out-dir", default="/tmp/dowupl")
     sp.add_argument("--ffmpeg", default="ffmpeg")
     sp.add_argument("--td", default="http://127.0.0.1:8081")
-    sp.set_defaults(func=cmd_download_job)
+    sp.set_defaults(func=cmd_action_job)
 
-    sp = sub.add_parser("probe-job", help="probe a link for the bot: title, duration, poster, formats")
+    sp = sub.add_parser("action-fail", help="post 'failed' if a run ended without a terminal state")
+    sp.set_defaults(func=cmd_action_fail)
+
+    sp = sub.add_parser("probe-job", help="probe a link: title, duration, poster, measured sizes")
     sp.add_argument("url")
+    sp.add_argument("--ffmpeg", default="ffmpeg")
     sp.set_defaults(func=cmd_probe_job)
 
     sp = sub.add_parser("fetch", help="one command: URL + quality -> a finished file")

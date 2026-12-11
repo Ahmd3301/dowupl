@@ -1,19 +1,21 @@
 name: dowupl
 
-# One job per request, nothing always-on. The Worker dispatches repository_dispatch
-# when a user sends a link (probe) or picks a quality (download).
+# One run per request, nothing always-on. The Worker dispatches repository_dispatch
+# when a user sends a link (dowupl_job) or picks a quality (dowupl_download) and
+# never hears back: this run owns the Telegram message from its first edit to its
+# last. Two requests from the same user are two independent runs.
 #
 # This repo is public, so logs are world-readable: nothing here prints a URL the
 # user sent, a stream URL, a cookie, a token or a file path. Inputs are masked,
-# results stay in files, and stdout carries progress numbers only.
+# results stay in files, and stdout carries numbers only.
 
 on:
   repository_dispatch:
-    types: [dowupl_probe, dowupl_download, dowupl_series]
+    types: [dowupl_job, dowupl_download]
   workflow_dispatch:
     inputs:
       url:
-        description: "episode URL"
+        description: "episode URL (measures the sizes, prints numbers, touches nothing)"
         required: true
 
 concurrency:
@@ -23,14 +25,11 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  WORKER_URL: https://dowupl.ahmedbin3301.workers.dev
-
 jobs:
-  probe:
-    if: github.event_name == 'workflow_dispatch' || github.event.action == 'dowupl_probe'
+  job:
+    if: github.event_name == 'workflow_dispatch' || github.event.action == 'dowupl_job'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,81 +37,48 @@ jobs:
           python-version: "3.12"
       - name: install
         run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
           python -m pip install -q --upgrade pip
           python -m pip install -q -e .
       - name: mask inputs
         run: |
           echo "::add-mask::${{ github.event.client_payload.url }}"
           echo "::add-mask::${{ github.event.client_payload.job_id }}"
-      - name: probe
+          echo "::add-mask::${{ github.event.client_payload.message_id }}"
+      - name: measure sizes (manual run)
+        if: github.event_name == 'workflow_dispatch'
         env:
-          URL: ${{ github.event.client_payload.url || github.event.inputs.url }}
+          URL: ${{ github.event.inputs.url }}
         run: |
           set -euo pipefail
-          python -m dowupl.cli probe-job "$URL" > /tmp/probe.json || echo '{"ok":false}' > /tmp/probe.json
-          jq -c '{ok, platform, title, duration_s, formats: (.formats | length)}' /tmp/probe.json
-      - name: post back
+          python -m dowupl.cli probe-job "$URL" --ffmpeg "$(command -v ffmpeg)" > /tmp/probe.json || echo '{"ok":false}' > /tmp/probe.json
+          jq -c '{ok, platform, duration_s, sizes: [(.formats // [])[].size], sources: [(.formats // [])[].size_source]}' /tmp/probe.json
+      - name: probe and show the buttons
+        if: github.event_name == 'repository_dispatch'
         env:
           JOB_ID: ${{ github.event.client_payload.job_id }}
-          CHAT_ID: ${{ github.event.client_payload.chat_id }}
-          ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
-        run: |
-          set -euo pipefail
-          OK=$(jq -r '.ok' /tmp/probe.json)
-          if [ "$OK" != "true" ]; then
-            BODY=$(jq -nc --arg j "$JOB_ID" --arg c "$CHAT_ID" '{job_id:$j,user_id:($c|tonumber),state:"failed"}')
-          else
-            BODY=$(jq -c --arg j "$JOB_ID" --arg c "$CHAT_ID" '
-              def human:
-                if . >= 1073741824 then ((. / 1073741824 * 100 | round) / 100 | tostring) + "GB"
-                elif . >= 1048576 then ((. / 1048576 | round) | tostring) + "MB"
-                else ((. / 1024 | round) | tostring) + "KB" end;
-              {
-                job_id: $j,
-                user_id: ($c | tonumber),
-                state: "ready",
-                patch: {
-                  title: .title,
-                  duration_s: .duration_s,
-                  thumbnail: .thumbnail,
-                  formats: (.formats | map({height, size, tbr, label: ((.height | tostring) + "p · " + ((.size // 0) | human))}))
-                }
-              }' /tmp/probe.json)
-          fi
-          code=$(curl -s -o /tmp/post.out -w '%{http_code}' -X POST "$WORKER_URL/action" \
-            -H "x-dowupl-action-secret: $ACTION_SECRET" \
-            -H 'content-type: application/json' \
-            --data "$BODY")
-          echo "post status $code"
-          cat /tmp/post.out
-          test "$code" = "200"
-
-  series:
-    if: github.event.action == 'dowupl_series'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: install
-        run: |
-          python -m pip install -q --upgrade pip
-          python -m pip install -q -e .
-      - name: mask inputs
-        run: |
-          echo "::add-mask::${{ github.event.client_payload.url }}"
-          echo "::add-mask::${{ github.event.client_payload.job_id }}"
-      - name: list episodes
-        env:
           URL: ${{ github.event.client_payload.url }}
-          JOB_ID: ${{ github.event.client_payload.job_id }}
-          USER_ID: ${{ github.event.client_payload.user_id || github.event.client_payload.chat_id }}
-          ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          MESSAGE_ID: ${{ github.event.client_payload.message_id }}
+          LANG: ${{ github.event.client_payload.lang }}
+          EPISODE_INDEX: ${{ github.event.client_payload.episode_index }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DOWUPL_TERMINAL_FILE: /tmp/dowupl/terminal
         run: |
-          set -euo pipefail
-          python -m dowupl.cli series-job --url "$URL"
+          set -uo pipefail
+          mkdir -p /tmp/dowupl
+          python -m dowupl.cli action-job --ffmpeg "$(command -v ffmpeg)"
+      - name: say failed if the run died before its last edit
+        if: always() && github.event_name == 'repository_dispatch'
+        env:
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+          URL: ${{ github.event.client_payload.url }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          MESSAGE_ID: ${{ github.event.client_payload.message_id }}
+          LANG: ${{ github.event.client_payload.lang }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DOWUPL_TERMINAL_FILE: /tmp/dowupl/terminal
+        run: python -m dowupl.cli action-fail
 
   download:
     if: github.event.action == 'dowupl_download'
@@ -135,6 +101,7 @@ jobs:
           echo "::add-mask::${{ github.event.client_payload.url }}"
           echo "::add-mask::${{ github.event.client_payload.job_id }}"
           echo "::add-mask::${{ github.event.client_payload.chat_id }}"
+          echo "::add-mask::${{ github.event.client_payload.message_id }}"
       - name: start tdlight
         env:
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -142,21 +109,35 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/tdlight.sh "$API_ID" "$API_HASH" /tmp/tdlight 8081
-      - name: download and upload
+      - name: download, upload, and say done
         env:
-          URL: ${{ github.event.client_payload.url }}
-          QUALITY: ${{ github.event.client_payload.quality }}
           JOB_ID: ${{ github.event.client_payload.job_id }}
-          USER_ID: ${{ github.event.client_payload.user_id || github.event.client_payload.chat_id }}
+          URL: ${{ github.event.client_payload.url }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
-          ACTION_SECRET: ${{ secrets.ACTION_SECRET }}
+          MESSAGE_ID: ${{ github.event.client_payload.message_id }}
+          LANG: ${{ github.event.client_payload.lang }}
+          QUALITY: ${{ github.event.client_payload.quality }}
+          EPISODE_INDEX: ${{ github.event.client_payload.episode_index }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DOWUPL_TERMINAL_FILE: /tmp/dowupl/terminal
           # Only set for a test that needs to exercise the split path.
           SPLIT_CAP_MB: ${{ github.event.client_payload.split_cap_mb }}
         run: |
-          set -euo pipefail
-          python -m dowupl.cli download-job --url "$URL" --quality "$QUALITY" \
-            --out-dir /tmp/dowupl --ffmpeg "$(command -v ffmpeg)" --td http://127.0.0.1:8081
+          set -uo pipefail
+          mkdir -p /tmp/dowupl
+          python -m dowupl.cli action-job --out-dir /tmp/dowupl \
+            --ffmpeg "$(command -v ffmpeg)" --td http://127.0.0.1:8081
+      - name: say failed if the run died before its last edit
+        if: always()
+        env:
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+          URL: ${{ github.event.client_payload.url }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          MESSAGE_ID: ${{ github.event.client_payload.message_id }}
+          LANG: ${{ github.event.client_payload.lang }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DOWUPL_TERMINAL_FILE: /tmp/dowupl/terminal
+        run: python -m dowupl.cli action-fail
       - name: stop tdlight
         if: always()
         run: |
