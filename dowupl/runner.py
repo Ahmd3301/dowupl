@@ -41,7 +41,12 @@ class Reporter:
             self.url,
             data=body,
             method="POST",
-            headers={"content-type": "application/json", "x-dowupl-action-secret": self.secret},
+            headers={
+                "content-type": "application/json",
+                "x-dowupl-action-secret": self.secret,
+                # Cloudflare blocks the default Python-urllib agent (error 1010).
+                "user-agent": "dowupl-runner/1.0",
+            },
         )
         try:
             with urllib.request.urlopen(req, timeout=20) as r:

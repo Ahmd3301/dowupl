@@ -276,6 +276,7 @@ def cmd_download_job(args: argparse.Namespace) -> int:
         return 2
 
     reporter = Reporter(worker, secret, job_id, user_id)
+    os.makedirs(args.out_dir, exist_ok=True)
     out_path = os.path.join(args.out_dir, f"{job_id}.mp4")
     try:
         result = download(args.url, args.quality, out_path, args.ffmpeg, reporter)
