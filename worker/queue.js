@@ -17,6 +17,31 @@
 
 import { t } from "./strings.js";
 
+
+// ---------------------------------------------------------------- formatting
+function fmtBytes(n) {
+  if (!n) return "";
+  if (n >= 1073741824) return (n / 1073741824).toFixed(2) + "GB";
+  if (n >= 1048576) return Math.round(n / 1048576) + "MB";
+  if (n >= 1024) return Math.round(n / 1024) + "KB";
+  return n + "B";
+}
+function fmtSpeed(bps) {
+  if (!bps) return "";
+  if (bps >= 1048576) return (bps / 1048576).toFixed(1) + "MB/s";
+  if (bps >= 1024) return Math.round(bps / 1024) + "KB/s";
+  return bps + "B/s";
+}
+function fmtEta(s) {
+  if (s === null || s === undefined) return "";
+  const m = Math.floor(s / 60), sec = Math.max(0, Math.round(s % 60));
+  return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+function bar(pct) {
+  const filled = Math.max(0, Math.min(10, Math.round((pct / 100) * 10)));
+  return "\u2593".repeat(filled) + "\u2591".repeat(10 - filled);
+}
+
 const RANK = { queued: 0, probing: 1, ready: 2, downloading: 3, uploading: 4, done: 5, failed: 5 };
 const TERMINAL = new Set(["done", "failed"]);
 const MAX_ATTEMPTS = 3;
@@ -183,12 +208,47 @@ export class JobQueue {
       await this.save(data);
     }
 
+    if (nextState === "downloading" && !job.download_dispatched) {
+      job.download_dispatched = true;
+      job.download_attempts = (job.download_attempts || 0) + 1;
+      await this.save(data);
+      const status = await this.github("dowupl_download", {
+        job_id: job.id,
+        url: job.url,
+        chat_id: job.chat_id,
+        user_id: job.user_id,
+        quality: job.quality,
+        lang: job.lang,
+      });
+      if (!(status >= 200 && status < 300)) {
+        job.download_dispatched = false;
+        await this.save(data);
+      }
+    }
+
     if (TERMINAL.has(nextState)) await this.pump(data);
     return { applied: true, job };
   }
 
   textFor(job, state) {
     const lang = job.lang;
+    const p = job.progress || {};
+    if (state === "downloading") {
+      const head = t(lang, "downloading", { quality: job.quality || "" });
+      if (p.pct === undefined) return head;
+      const bits = [fmtBytes(p.size), fmtSpeed(p.speed), p.eta ? fmtEta(p.eta) + " left" : ""]
+        .filter(Boolean)
+        .join(" · ");
+      return `${head}\n${bar(p.pct)} ${p.pct}%${bits ? "\n" + bits : ""}`;
+    }
+    if (state === "uploading") {
+      const head = t(lang, "uploading");
+      if (p.pct === undefined) return head;
+      return `${head}\n${bar(p.pct)} ${p.pct}%${p.size ? "\n" + fmtBytes(p.size) : ""}`;
+    }
+    if (state === "done") {
+      return t(lang, "done", { quality: job.quality || "", size: fmtBytes(job.bytes) });
+    }
     if (state === "ready") {
       const head = [job.title, job.duration_s ? `${Math.round(job.duration_s)}s` : null]
         .filter(Boolean)

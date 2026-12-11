@@ -224,6 +224,54 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 3
 
 
+def cmd_download_job(args: argparse.Namespace) -> int:
+    import os
+
+    from .runner import Reporter, download, plan_parts, split_file, upload
+
+    job_id = os.environ.get("JOB_ID", "")
+    user_id = os.environ.get("USER_ID", "")
+    worker = os.environ.get("WORKER_URL", "")
+    secret = os.environ.get("ACTION_SECRET", "")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("CHAT_ID", user_id)
+    if not (job_id and user_id and worker and secret):
+        print("download-job needs JOB_ID, USER_ID, WORKER_URL and ACTION_SECRET", file=sys.stderr)
+        return 2
+
+    reporter = Reporter(worker, secret, job_id, user_id)
+    out_path = os.path.join(args.out_dir, f"{job_id}.mp4")
+    try:
+        result = download(args.url, args.quality, out_path, args.ffmpeg, reporter)
+    except Exception as exc:  # noqa: BLE001 - every failure must reach the user
+        reporter.post("failed")
+        print(f"download failed: {type(exc).__name__}", file=sys.stderr)
+        return 2
+
+    if not result["ok"]:
+        reporter.post("failed")
+        print("download produced no file", file=sys.stderr)
+        return 2
+
+    parts = plan_parts(result["bytes"], result["duration_s"] or 0)
+    reporter.post("uploading", {"progress": {"pct": 0}, "bytes": result["bytes"]})
+    files = split_file(out_path, parts, args.out_dir, args.ffmpeg)
+    if not files:
+        reporter.post("failed")
+        print("split produced no parts", file=sys.stderr)
+        return 2
+
+    results = upload(files, chat_id, result["title"], token, reporter, base_url=args.td)
+    ok = all(r["ok"] for r in results)
+    if ok:
+        reporter.post("done", {"bytes": result["bytes"], "parts": len(results)})
+    else:
+        reporter.post("failed", {"parts": len(results)})
+    print(json.dumps({"ok": ok, "parts": len(results), "bytes": result["bytes"],
+                      "elapsed_s": result["elapsed_s"], "height": result["height"]}))
+    return 0 if ok else 3
+
+
 def cmd_probe_job(args: argparse.Namespace) -> int:
     from .fetch import FetchError, probe
 
@@ -349,6 +397,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-ffprobe", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_probe)
+
+    sp = sub.add_parser("download-job", help="download, split if needed, upload through tdlight")
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--quality", default="720")
+    sp.add_argument("--out-dir", default="/tmp/dowupl")
+    sp.add_argument("--ffmpeg", default="ffmpeg")
+    sp.add_argument("--td", default="http://127.0.0.1:8081")
+    sp.set_defaults(func=cmd_download_job)
 
     sp = sub.add_parser("probe-job", help="probe a link for the bot: title, duration, poster, formats")
     sp.add_argument("url")
