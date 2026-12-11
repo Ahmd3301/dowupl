@@ -185,6 +185,45 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0 if report.playable else 3
 
 
+# ---------------------------------------------------------------- fetch
+def cmd_fetch(args: argparse.Namespace) -> int:
+    from .fetch import FetchError, fetch
+
+    try:
+        result = fetch(
+            args.url,
+            quality=args.quality,
+            out_dir=args.out_dir,
+            name=args.name,
+            ffmpeg=args.ffmpeg,
+            seconds=args.seconds,
+            timeout_s=args.timeout,
+        )
+    except FetchError as exc:
+        payload = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"fetch: {payload['error']}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"platform  {result['platform']}  server {result['server']}  {result['quality']}")
+        if result.get("title"):
+            print(f"title     {result['title']}")
+        print(f"file      {result['path']}  {result['bytes']} bytes  {result['elapsed_s']}s")
+        if result.get("duration_s"):
+            print(f"duration  {result['duration_s']}s  bitrate {result.get('bit_rate')}")
+        v = result.get("video") or {}
+        if v:
+            print(f"video     {v.get('codec')} {v.get('width')}x{v.get('height')} {v.get('fps')}fps")
+        a = result.get("audio") or {}
+        if a:
+            print(f"audio     {a.get('codec')} {a.get('sample_rate')}Hz {a.get('channels')}ch")
+    return 0 if result.get("ok") else 3
+
+
 def cmd_selftest(args: argparse.Namespace) -> int:
     """Offline checks of the logic that was ported, including the sharp edges."""
     results: List[Dict[str, Any]] = []
@@ -297,6 +336,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-ffprobe", action="store_true")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_probe)
+
+    sp = sub.add_parser("fetch", help="one command: URL + quality -> a finished file")
+    sp.add_argument("url")
+    sp.add_argument("--quality", default="best", help="720, 480, 360, 1080, best, worst or audio")
+    sp.add_argument("--out-dir", default=".")
+    sp.add_argument("--name", default=None, help="output file stem (default: <platform>-<height>p)")
+    sp.add_argument("--ffmpeg", default="ffmpeg")
+    sp.add_argument("--seconds", type=float, default=None, help="cut to N seconds (smoke tests)")
+    sp.add_argument("--timeout", type=int, default=3600, help="ffmpeg timeout in seconds")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_fetch)
 
     sp = sub.add_parser("selftest", help="offline checks of the ported logic")
     sp.add_argument("--json", action="store_true")

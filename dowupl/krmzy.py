@@ -580,6 +580,7 @@ def download_hls(
     seconds: Optional[float] = None,
     ffmpeg: str = "ffmpeg",
     timeout_s: int = 600,
+    audio_only: bool = False,
 ) -> Dict[str, Any]:
     """Download an HLS stream to a local file with ffmpeg, then verify with ffprobe.
 
@@ -596,7 +597,10 @@ def download_hls(
     cmd = [ffmpeg, "-y", "-loglevel", "error", "-headers", headers, "-i", url]
     if seconds:
         cmd += ["-t", str(int(seconds))]
-    cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_path]
+    if audio_only:
+        cmd += ["-vn", "-c:a", "copy", "-movflags", "+faststart", out_path]
+    else:
+        cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_path]
     started = __import__("time").time()
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
     elapsed = __import__("time").time() - started

@@ -95,6 +95,28 @@ by the theme validator rather than silently used.
 `DOWUPL_SOLVE_BUDGET_S` (default 300) caps the browser solve attempt, which is how
 the tests keep a challenge failure under a minute.
 
+## One command for the runner
+
+`fetch` is the whole interface the Actions job needs: a URL and a quality in, a
+finished file out. It picks the platform from the host, resolves the stream,
+chooses the variant, downloads with ffmpeg, verifies with ffprobe, and prints one
+JSON object.
+
+```bash
+python -m dowupl.cli fetch --url "$URL" --quality 720 --out-dir /tmp/dowupl --json
+```
+
+`--quality` takes a height (`1080`, `720`, `480`, `360`), `best`, `worst`, or
+`audio` (the best variant's audio track as `.m4a`). A height the server does not
+carry falls back to the closest lower variant. The JSON carries `ok`, `platform`,
+`title`, `server`, `quality`, `path`, `bytes`, `duration_s`, `bit_rate`, `video`,
+`audio` and `elapsed_s`. A host with no download path returns
+`{"ok": false, "error": "NotSupported", ...}` and exit code 2.
+
+Measured on the Krmzy episode: 360p 30s = 1,027,372 B (640x360 h264 60fps, aac
+mono) in 3.7s; 1080p 15s = 6,588,669 B (1920x1080 h264, aac stereo) in 4.0s;
+audio 20s = 486,544 B .m4a in 4.2s.
+
 ## Krmzy (third platform, fully working)
 
 `dowupl/krmzy.py` ports `KrmzyExtractor.kt` and downloads for real.
