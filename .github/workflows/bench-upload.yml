@@ -1,0 +1,74 @@
+name: bench-upload
+
+# Manual only: times one document upload of a fixed size through the local
+# tdlight Bot API server (MTProto), so the Actions path and the Workers path can
+# be compared on the same chat with the same bytes. Touches no other workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mb:
+        description: "size in MB"
+        required: true
+        default: "20"
+      chat_id:
+        description: "chat to send the test document to"
+        required: true
+        default: "1250077365"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: start tdlight
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          command -v jq >/dev/null || sudo apt-get install -y -qq jq
+          bash scripts/tdlight.sh "$API_ID" "$API_HASH" /tmp/tdlight 8081
+      - name: time one document upload
+        env:
+          MB: ${{ github.event.inputs.mb }}
+          CHAT: ${{ github.event.inputs.chat_id }}
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - "$MB" <<'PY'
+          import sys
+          mb = int(sys.argv[1])
+          block = bytes(range(256)) * 256
+          with open("/tmp/bench.bin", "wb") as f:
+              for _ in range(mb * 1024 * 1024 // len(block)):
+                  f.write(block)
+          PY
+          ls -l /tmp/bench.bin
+          start=$(date +%s.%N)
+          curl -s -o /tmp/res.json -w 'http %{http_code}\n' \
+            -F "chat_id=$CHAT" -F "caption=bench 5: tdlight/MTProto upload, Actions path, deleting after" \
+            -F "document=@/tmp/bench.bin" "http://127.0.0.1:8081/bot$TOKEN/sendDocument"
+          end=$(date +%s.%N)
+          python3 - "$start" "$end" <<'PY'
+          import json, sys
+          w = float(sys.argv[2]) - float(sys.argv[1])
+          res = json.load(open("/tmp/res.json"))
+          doc = (res.get("result") or {}).get("document") or {}
+          print(json.dumps({
+              "ok": res.get("ok"),
+              "seconds": round(w, 2),
+              "bytes": doc.get("file_size"),
+              "mb_s": round((doc.get("file_size") or 0) / 1048576 / w, 2) if w else None,
+              "message_id": (res.get("result") or {}).get("message_id"),
+              "error": res.get("description"),
+          }))
+          PY
+      - name: stop tdlight
+        if: always()
+        run: |
+          if [ -f /tmp/tdlight/pid ]; then kill "$(cat /tmp/tdlight/pid)" 2>/dev/null || true; fi
