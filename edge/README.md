@@ -260,3 +260,8 @@ Analytics caveat: on this plan `workersInvocationsAdaptive` returns no `scriptNa
 attribution for these scripts (they land in `__unknown__`), so a per-script CPU p99 is not
 available; the bucket reported p50 2.3ms and p99 1.108s over the window, which does not
 reconcile with a 10ms per-invocation reading and is reported as observed, not explained.
+
+The failure message counts against the plan the user tapped, not the re-split denominator:
+`failedText()` uses `all_parts` (19) rather than `total_parts` after the ladder has split
+the episode (86), so a half-delivered episode reads "failed after 5 of 19 parts". A test
+run (`max_parts`) still reports its own truncated count.

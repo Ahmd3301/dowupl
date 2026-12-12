@@ -44,7 +44,9 @@ function segmentsPerPart(env, avgSegmentBytes) {
   return Math.max(1, Math.min(byBudget, byBytes));
 }
 const PROBE_SAMPLES = 36;                      // HEADs per variant for the size estimate
-const MAX_PARTS_PER_ALARM = 3;
+const MAX_PARTS_PER_ALARM = 1;                 // one part per alarm; the alarm re-arms itself
+                                               // after each part, so the CPU cost of a part is
+                                               // never added to another part's in one invocation
 const WATCHDOG_IDLE_MS = 90 * 1000;            // no progress for this long = the runner died                 // 3 measure + 3 upload = 6 connections
 const DEDUPE_TTL = 60 * 15;
 const LANG_TTL = 60 * 60 * 24 * 365;
@@ -688,7 +690,10 @@ function progressText(job) {
 }
 
 function failedText(job) {
-  return t(job.lang, "failed_parts", { done: job.delivered || 0, total: job.total_parts || 0 });
+  // The denominator the user was promised when he tapped, not the re-split count
+  // the downgrade ladder leaves behind: "failed after 5 of 19", never "5 of 86".
+  const total = job.test ? (job.total_parts || 0) : (job.all_parts || job.total_parts || 0);
+  return t(job.lang, "failed_parts", { done: job.delivered || 0, total });
 }
 
 function doneText(job) {
