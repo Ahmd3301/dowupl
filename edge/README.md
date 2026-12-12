@@ -138,6 +138,51 @@ Worker cannot remux. That is a property of the source, not a bug to fix here.
   (the 20MB bot download cap), so a part cannot be pulled back from the Bot API for
   verification.
 
+## Transmuxing TS to fMP4 inside the Worker (mux.js)
+
+This changes the playability answer: the Worker can turn MPEG-TS into a real fragmented
+MP4 itself, so a TS platform no longer means unplayable files.
+
+- **Bundle**: `mux.js` 7.1.0, the mp4 transmuxer only, bundled with esbuild
+  (`npx esbuild mux-entry.js --bundle --format=esm --minify --target=es2020`). **67.2 KB
+  minified**, uploaded as a second module (`mux-bundle.js`) next to `edge.js`. It has
+  **no reference to `window`, `document`, `navigator` or `self`**, so nothing had to be
+  worked around: it runs in the Workers runtime as is.
+- **Memory**: one segment in, one fragment out; nothing else is held. The multipart body
+  is produced by a producer loop (a `pull`-driven stream stalls when the transmuxer emits
+  nothing for a push).
+- **Only the first init segment goes in the file**: mux.js can re-emit an init when it
+  re-initialises; a second `ftyp`/`moov` mid-file makes the parser give up.
+
+Measured, all against chat 1250077365 and deleted afterwards:
+
+| input | TS bytes | MP4 bytes | wall | Telegram said |
+| --- | --- | --- | --- | --- |
+| 1 segment | 370,360 | 329,914 | 1.58s | duration 11, 640x360, **thumb true** |
+| 2 segments | 677,552 | 594,573 | 1.70s | duration 21, 640x360, **thumb true** |
+| 8 segments (the ffmpeg control's bytes) | 4,039,744 | 3,732,753 | 2.52s | **duration 81, 640x360, thumb true** - identical to the ffmpeg control |
+| 16 segments | 8,966,848 | 8,363,620 | 4.80s | duration 161, 640x360, thumb true |
+| 32 segments | 17,735,168 | 16,597,423 | 6.34s | duration 0, 320x320, thumb false |
+| 44 segments (a real part) | 22,880,352 | 21,373,421 | 8.95s | duration 0, 320x320, thumb false |
+
+**CPU**: Cloudflare's own analytics (`workersInvocationsAdaptive`, `quantiles.cpuTimeP50/P99`)
+for `dowupl-edge` over the test window: p50 **2.6 ms**, p99 **648 ms** - the p99 is the
+44-segment transmux. Pure transmux cost measured in V8 on the same bytes: **333 ms for
+22.88 MB = 14.5 ms of CPU per MB**. So a 23MB part is ~0.65 s of CPU, and a 342MB episode
+is ~13 s of CPU spread over its 20 parts. Against the limits: **free plan (10 ms per
+invocation) is impossible**, a single part is 65x over; **paid plan (30 s default) uses 2%
+of the budget per part**; the 5-minute ceiling is not needed. (`performance.now()` inside a
+Worker cannot measure this: the runtime freezes it during synchronous execution, which is
+why the number comes from the platform analytics and from V8 locally.)
+
+**The 10MB wall is Telegram's, not ours.** Above roughly 10MB the cloud Bot API stops
+processing videos: it stores them without a duration or a thumbnail and reports 320x320.
+Controls: an 8.36MB transmuxed MP4 was decoded (duration 161, thumb true); a 10.56MB
+ffmpeg-made MP4 and a 21.5MB ffmpeg-made MP4 were both stored with duration 0 and no
+thumbnail. The files are still valid MP4s and play, they just have no preview metadata.
+The local Bot API server (tdlight) does not have this limit, which is why the Actions path
+gets thumbnails on a 317MB file. Keeping parts at or below ~9MB buys real previews.
+
 ## Platform matrix: what the segments actually are (2026-12-12)
 
 Every row was measured from a Worker (`/_selftest` op `inspect_episode`, `inspect_url`,
