@@ -17,16 +17,35 @@ import { Transmuxer } from "./mux-bundle.js";
 // at PART_SEG_MAX segments (44) and each part is handled as two runner invocations:
 // measure, then upload. That, not Telegram's 50MB cap, is what sizes a part.
 
-const STRINGS = {"ar": {"start": "أهلاً 👋 ابعتلي أي لينك وأنا هنزّلهولك.", "help": "/start — البداية\n/help — المساعدة\n/lang — تغيير اللغة\nوابعت أي لينك على طول.", "lang_prompt": "اختار اللغة / Choose your language", "lang_set": "تم ضبط اللغة على العربية.", "processing": "⏳ Your request is processing...", "unsupported": "مش قادر أقرا اللينك ده / Can't read that link", "not_a_link": "مش قادر أقرا اللينك ده / Can't read that link", "error": "حصلت مشكلة / Something went wrong", "busy": "⏳ Your request is processing...", "probing_failed": "حصلت مشكلة / Something went wrong", "choose_quality": "اختار الجودة / Choose the quality", "choose_episode": "اختار الحلقة / Choose the episode", "downloading": "⬇️ Downloading {quality}", "uploading": "⬆️ Uploading", "done": "✅ تم · {quality} · {size}", "failed": "حصلت مشكلة / Something went wrong", "too_large": "الحد ٢ جيجا، اختار جودة أصغر / Over the 2GB limit, pick a smaller quality", "cancelled": "اتلغى / Cancelled"}, "en": {"start": "Send me any link and I'll fetch it for you.", "help": "/start — start\n/help — this message\n/lang — change language\nOr just send any link.", "lang_prompt": "اختار اللغة / Choose your language", "lang_set": "Language set to English.", "processing": "⏳ Your request is processing...", "unsupported": "مش قادر أقرا اللينك ده / Can't read that link", "not_a_link": "مش قادر أقرا اللينك ده / Can't read that link", "error": "حصلت مشكلة / Something went wrong", "busy": "⏳ Your request is processing...", "probing_failed": "حصلت مشكلة / Something went wrong", "choose_quality": "اختار الجودة / Choose the quality", "choose_episode": "اختار الحلقة / Choose the episode", "downloading": "⬇️ Downloading {quality}", "uploading": "⬆️ Uploading", "done": "✅ تم · {quality} · {size}", "failed": "حصلت مشكلة / Something went wrong", "too_large": "الحد ٢ جيجا، اختار جودة أصغر / Over the 2GB limit, pick a smaller quality", "cancelled": "اتلغى / Cancelled"}};
+const STRINGS = {"ar": {"start": "أهلاً 👋 ابعتلي أي لينك وأنا هنزّلهولك.", "help": "/start — البداية\n/help — المساعدة\n/lang — تغيير اللغة\nوابعت أي لينك على طول.", "lang_prompt": "اختار اللغة / Choose your language", "lang_set": "تم ضبط اللغة على العربية.", "processing": "⏳ Your request is processing...", "unsupported": "مش قادر أقرا اللينك ده / Can't read that link", "not_a_link": "مش قادر أقرا اللينك ده / Can't read that link", "error": "حصلت مشكلة / Something went wrong", "busy": "⏳ Your request is processing...", "probing_failed": "حصلت مشكلة / Something went wrong", "choose_quality": "اختار الجودة / Choose the quality", "choose_episode": "اختار الحلقة / Choose the episode", "downloading": "⬇️ Downloading {quality}", "uploading": "⬆️ Uploading", "done": "✅ تم · {quality} · {size}", "failed": "حصلت مشكلة / Something went wrong",
+    "failed_parts": "⚠️ حصلت مشكلة بعد {done} من {total} جزء / Failed after {done} of {total} parts", "too_large": "الحد ٢ جيجا، اختار جودة أصغر / Over the 2GB limit, pick a smaller quality", "cancelled": "اتلغى / Cancelled"}, "en": {"start": "Send me any link and I'll fetch it for you.", "help": "/start — start\n/help — this message\n/lang — change language\nOr just send any link.", "lang_prompt": "اختار اللغة / Choose your language", "lang_set": "Language set to English.", "processing": "⏳ Your request is processing...", "unsupported": "مش قادر أقرا اللينك ده / Can't read that link", "not_a_link": "مش قادر أقرا اللينك ده / Can't read that link", "error": "حصلت مشكلة / Something went wrong", "busy": "⏳ Your request is processing...", "probing_failed": "حصلت مشكلة / Something went wrong", "choose_quality": "اختار الجودة / Choose the quality", "choose_episode": "اختار الحلقة / Choose the episode", "downloading": "⬇️ Downloading {quality}", "uploading": "⬆️ Uploading", "done": "✅ تم · {quality} · {size}", "failed": "حصلت مشكلة / Something went wrong",
+    "failed_parts": "⚠️ حصلت مشكلة بعد {done} من {total} جزء / Failed after {done} of {total} parts", "too_large": "الحد ٢ جيجا، اختار جودة أصغر / Over the 2GB limit, pick a smaller quality", "cancelled": "اتلغى / Cancelled"}};
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const HOME = "https://krmzy.org";
 const PACK = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-const PART_SEG_MAX = 44;                       // 44 HEADs, then 45 GETs: fits in 50
-const PART_BYTES_MAX = 49 * 1024 * 1024;       // under Telegram's 50MB upload cap
+// A part costs one HEAD per segment (measure invocation) and one GET per segment
+// plus one POST (upload invocation). The per-invocation subrequest budget is 50
+// on the Workers free plan and 1000 on Workers Paid, so the segment count per
+// part is derived from the plan, never hardcoded. PART_BYTES_MAX is Telegram's
+// 50MB upload cap with a margin for the multipart framing.
+const PART_BYTES_MAX = 49 * 1024 * 1024;
+const SUBREQUESTS_FREE = 50;
+const SUBREQUESTS_PAID = 1000;
+const SUBREQUEST_HEADROOM = 4;
+function subrequestBudget(env) {
+  const plan = String((env && env.WORKERS_PLAN) || "free").toLowerCase();
+  return plan === "paid" ? SUBREQUESTS_PAID : SUBREQUESTS_FREE;
+}
+function segmentsPerPart(env, avgSegmentBytes) {
+  const byBudget = subrequestBudget(env) - SUBREQUEST_HEADROOM;
+  const byBytes = Math.floor(PART_BYTES_MAX / Math.max(1, avgSegmentBytes || 1));
+  return Math.max(1, Math.min(byBudget, byBytes));
+}
 const PROBE_SAMPLES = 36;                      // HEADs per variant for the size estimate
-const MAX_PARTS_PER_ALARM = 3;                 // 3 measure + 3 upload = 6 connections
+const MAX_PARTS_PER_ALARM = 3;
+const WATCHDOG_IDLE_MS = 90 * 1000;            // no progress for this long = the runner died                 // 3 measure + 3 upload = 6 connections
 const DEDUPE_TTL = 60 * 15;
 const LANG_TTL = 60 * 60 * 24 * 365;
 
@@ -388,8 +407,8 @@ async function probeUrl(env, url, episode) {
 
 // Split a media playlist into parts: whole contiguous segments, at most
 // PART_SEG_MAX of them and at most PART_BYTES_MAX bytes.
-function planParts(playlist, avg) {
-  const perPart = Math.max(1, Math.min(PART_SEG_MAX, Math.floor(PART_BYTES_MAX / Math.max(1, avg))));
+function planParts(playlist, avg, env) {
+  const perPart = segmentsPerPart(env, avg);
   const parts = [];
   for (let i = 0; i < playlist.segs.length; i += perPart) {
     parts.push({ index: parts.length, segs: playlist.segs.slice(i, i + perPart), bytes: 0, state: "pending", sent: 0, seconds: 0 });
@@ -405,7 +424,7 @@ export class Job {
   }
 
   async load() { return (await this.state.storage.get("job")) || null; }
-  async save(job) { await this.state.storage.put("job", job); }
+  async save(job) { job.updated = Date.now(); await this.state.storage.put("job", job); }
 
   async fetch(request) {
     const url = new URL(request.url);
@@ -413,6 +432,7 @@ export class Job {
     if (url.pathname === "/probe") return this.probe(body);
     if (url.pathname === "/start") return this.start(body);
     if (url.pathname === "/state") return json({ ok: true, job: await this.load() });
+    if (url.pathname === "/watchdog") return this.watchdog();
     return json({ ok: false, error: "unknown" }, 404);
   }
 
@@ -463,6 +483,17 @@ export class Job {
     }
   }
 
+  // Parts are ranges over the playlist, never copies of it: the Durable Object
+  // state stays small, and a failed part can be re-split without re-planning the
+  // whole episode.
+  planRanges(from, segCount, per) {
+    const parts = [];
+    for (let i = from; i < segCount; i += per) {
+      parts.push({ index: parts.length, from: i, to: Math.min(i + per, segCount), state: "pending", bytes: 0, sent: 0, seconds: 0 });
+    }
+    return parts;
+  }
+
   async start(body) {
     const job = await this.load();
     if (!job) return json({ ok: false, error: "no job" }, 404);
@@ -477,30 +508,37 @@ export class Job {
     job.phase = "planning";
     await this.save(job);
     try {
-      const mp = await page(row.url, row.referer);
-      if (mp.status !== 200) throw new Error("playlist HTTP " + mp.status);
-      const playlist = parseMedia(mp.text, row.url);
-      if (!playlist.segs.length) throw new Error("the playlist has no segments");
-      job.parts = planParts(playlist, row.seg_bytes_avg);
+      const pl = await this.playlist(job);
+      const per = segmentsPerPart(this.env, row.seg_bytes_avg);
+      job.plan = String(this.env.WORKERS_PLAN || "free");
+      job.segments_per_part = per;
+      job.segments = pl.segs.length;
+      job.parts = this.planRanges(0, pl.segs.length, per);
       job.all_parts = job.parts.length;
-      if (body.max_parts) { job.parts = job.parts.slice(0, Number(body.max_parts)); job.test = true; }
+      if (body.max_parts) { job.max_parts = Number(body.max_parts); job.parts = job.parts.slice(0, job.max_parts); job.test = true; }
+      if (body.fail_once_part !== undefined && body.fail_once_part !== null) job.fail_once_part = Number(body.fail_once_part);
       job.total_parts = job.parts.length;
-      job.duration_s = playlist.duration || row.duration_s || null;
-      job.segments = playlist.segs.length;
+      job.duration_s = pl.duration || row.duration_s || null;
       job.phase = "running";
       job.started = Date.now();
+      job.delivered = 0;
       job.sent_bytes = 0;
       await this.save(job);
-      await this.edit(job, t(job.lang, "downloading", { quality: label }) + "\n" + bar(0) + " 0% · 0/" + job.total_parts);
+      await this.env.DOWUPL_EDGE.put("live:" + job.id, "1", { expirationTtl: 86400 });
+      await this.edit(job, progressText(job));
       await this.state.storage.setAlarm(Date.now() + 10);
-      return json({ ok: true, parts: job.total_parts, segments: job.segments, phase: job.phase });
+      return json({ ok: true, parts: job.total_parts, segments: job.segments, segments_per_part: per, plan: job.plan, phase: job.phase });
     } catch (err) {
-      job.phase = "failed";
-      job.error = String(err && err.message || err).slice(0, 300);
-      await this.save(job);
-      await this.edit(job, t(job.lang, "failed"));
-      return json({ ok: false, error: job.error });
+      return this.fail(job, err && err.message || err);
     }
+  }
+
+  async playlist(job) {
+    const r = await page(job.quality.url, job.quality.referer);
+    if (r.status !== 200) throw new Error("playlist HTTP " + r.status);
+    const pl = parseMedia(r.text, job.quality.url);
+    if (!pl.segs.length) throw new Error("the playlist has no segments");
+    return pl;
   }
 
   async edit(job, text) {
@@ -513,83 +551,95 @@ export class Job {
   async alarm() {
     let job = await this.load();
     if (!job || job.phase !== "running") return;
-    const pending = job.parts.filter((p) => p.state === "pending" || p.state === "measuring").slice(0, MAX_PARTS_PER_ALARM);
-    if (!pending.length) return this.finish(job);
-    const results = await Promise.all(pending.map((part) =>
-      this.runPart(job, part).then((r) => r).catch((e) => ({ index: part.index, error: String((e && e.message) || e).slice(0, 300) }))));
-    job = await this.load();
-    const bad = results.find((r) => r.error);
-    if (bad) {
-      const failedPart = job.parts.find((p) => p.index === bad.index);
-      if (failedPart && !failedPart.retried) {
-        // One retry from the source: a segment stream is idempotent, so a
-        // truncated part costs one more pass, not a lost file.
-        failedPart.retried = true;
-        await this.save(job);
-        await this.state.storage.setAlarm(Date.now() + 10);
-        return;
+    try {
+      const pending = job.parts.filter((p) => p.state === "pending").slice(0, MAX_PARTS_PER_ALARM);
+      if (!pending.length) return this.finish(job);
+      const pl = await this.playlist(job);
+      const results = await Promise.all(pending.map((part) =>
+        this.runPart(job, part, pl.segs.slice(part.from, part.to))
+          .then((r) => r)
+          .catch((e) => ({ index: part.index, error: String((e && e.message) || e).slice(0, 300) }))));
+      job = await this.load();
+      const bad = results.find((r) => r.error);
+      if (bad) return this.handlePartFailure(job, bad);
+      for (const r of results) {
+        const target = job.parts.find((p) => p.index === r.index);
+        if (!target) continue;
+        target.state = "done";
+        target.bytes = r.bytes;
+        target.sent = r.sent;
+        target.seconds = r.seconds;
+        target.file_id = r.file_id || null;
+        target.kind = r.kind || null;
+        target.played = r.played || null;
       }
-      job.phase = "failed";
-      job.error = bad.error;
+      job.delivered = job.parts.filter((p) => p.state === "done").length;
+      job.sent_bytes = job.parts.reduce((a, p) => a + (p.sent || 0), 0);
       await this.save(job);
-      await this.edit(job, t(job.lang, "failed"));
-      return;
-    }
-    for (const r of results) {
-      const target = job.parts.find((p) => p.index === r.index);
-      if (!target) continue;
-      target.state = "done";
-      target.bytes = r.bytes;
-      target.sent = r.sent;
-      target.seconds = r.seconds;
-      target.file_id = r.file_id || null;
-      target.kind = r.kind || null;
-      target.played = r.played || null;
-    }
-    job.sent_bytes = job.parts.reduce((a, p) => a + (p.sent || 0), 0);
-    const doneParts = job.parts.filter((p) => p.state === "done").length;
-    job.done_parts = doneParts;
-    await this.save(job);
-    const pct = (doneParts / job.total_parts) * 100;
-    const line = `${t(job.lang, "downloading", { quality: job.label })}\n${bar(pct)} ${Math.round(pct)}% · ${doneParts}/${job.total_parts}` +
-      (job.sent_bytes ? " · " + fmtBytes(job.sent_bytes) : "");
-    await this.edit(job, line);
-    if (job.parts.some((p) => p.state !== "done")) {
-      await this.state.storage.setAlarm(Date.now() + 10);
-    } else {
-      await this.finish(job);
+      await this.edit(job, progressText(job));
+      if (job.parts.some((p) => p.state !== "done")) await this.state.storage.setAlarm(Date.now() + 10);
+      else await this.finish(job);
+    } catch (err) {
+      const fresh = await this.load();
+      await this.fail(fresh, err && err.message || err);
     }
   }
 
-  async runPart(job, part) {
+  // One retry per part. If the failure looks like a plan/budget limit, the part
+  // size shrinks for everything still pending instead of failing the episode.
+  async handlePartFailure(job, bad) {
+    const part = job.parts.find((p) => p.index === bad.index);
+    const limitish = /subrequest|exceeded|CPU|limit|memory|1102|1027/i.test(bad.error);
+    if (part && !part.retried) {
+      part.retried = true;
+      part.last_error = bad.error;
+      if (limitish && job.segments_per_part > 8) {
+        const per = Math.max(8, Math.floor(job.segments_per_part / 2));
+        const done = job.parts.filter((p) => p.state === "done");
+        let rest = this.planRanges(part.from, job.segments, per).map((p, i) => ({ ...p, index: done.length + i }));
+        if (job.max_parts) rest = rest.slice(0, job.max_parts - done.length);
+        job.parts = [...done, ...rest];
+        job.total_parts = job.parts.length;
+        job.segments_per_part = per;
+        job.downgrades = (job.downgrades || 0) + 1;
+        job.downgrade_reason = bad.error;
+      }
+      await this.save(job);
+      await this.state.storage.setAlarm(Date.now() + 10);
+      return json({ ok: false, retrying: true, part: bad.index, error: bad.error, segments_per_part: job.segments_per_part });
+    }
+    return this.fail(job, bad.error);
+  }
+
+  async runPart(job, part, segs) {
     const which = (part.index % 3) + 1;
-    const measured = await rpc(this.env, which, { op: "measure", segs: part.segs, referer: job.quality.referer });
+    if (job.fail_once_part === part.index && !part.retried) {
+      throw new Error("injected mid-stream failure (test hook)");
+    }
+    const measured = await rpc(this.env, which, { op: "measure", segs, referer: job.quality.referer });
     if (!measured.total) throw new Error("part " + part.index + ": no segment length");
     const caption = [job.probe && job.probe.title, `part ${part.index + 1}/${job.total_parts}`].filter(Boolean).join(" · ");
     const started = Date.now();
     const sent = await rpc(this.env, which, {
-      op: "upload",
+      op: "transmux_upload",
       chat_id: job.chat_id,
-      segs: part.segs,
+      segs,
       referer: job.quality.referer,
-      total: measured.total,
+      caption,
       index: part.index,
       count: job.total_parts,
-      caption,
       duration: job.duration_s,
       width: job.quality.width,
       height: job.quality.height,
-      // A concatenated MPEG-TS part is a valid MPEG-TS stream; Telegram's edge
-      // drops a part whose filename extension it does not know (".ts" gets an
-      // empty 400), so the part is named .mp4 and the bytes are untouched.
       ext: "mp4",
     });
+    if (!sent.ok) throw new Error(String(sent.error || "upload failed"));
     return {
       index: part.index,
       bytes: measured.total,
-      sent: sent.bytes || measured.total,
+      sent: sent.mp4_bytes || measured.total,
       seconds: Math.round(((Date.now() - started) / 100) / 10),
-      file_id: sent.file_id || null,
+      file_id: sent.message_id ? String(sent.message_id) : null,
       kind: sent.kind || null,
       played: sent.played || null,
     };
@@ -598,12 +648,71 @@ export class Job {
   async finish(job) {
     job.phase = "done";
     job.finished = Date.now();
+    job.delivered = job.parts.filter((p) => p.state === "done").length;
     await this.save(job);
-    const total = job.parts.reduce((a, p) => a + (p.sent || 0), 0);
-    const doneText = t(job.lang, "done", { quality: job.label, size: fmtBytes(total) }) +
-      (job.test ? ` (test run: ${job.total_parts} of ${job.all_parts} parts)` : "");
-    await this.edit(job, doneText);
+    await this.edit(job, doneText(job));
+    await this.env.DOWUPL_EDGE.delete("live:" + job.id);
   }
+
+  // The status message is authoritative: every path that stops the job lands
+  // here, and it always says how many parts of how many were delivered.
+  async fail(job, reason) {
+    if (!job) return json({ ok: false, error: "no job" });
+    if (job.phase === "done" || job.phase === "failed") return json({ ok: true, already: job.phase });
+    job.phase = "failed";
+    job.error = String(reason || "").slice(0, 300);
+    job.finished = Date.now();
+    job.delivered = (job.parts || []).filter((p) => p.state === "done").length;
+    await this.save(job);
+    await this.edit(job, failedText(job));
+    await this.env.DOWUPL_EDGE.delete("live:" + job.id);
+    return json({ ok: true, failed: true, delivered: job.delivered, total: job.total_parts || 0, error: job.error });
+  }
+
+  // Called by the cron sweep: a job whose invocation died (CPU kill, crash) has
+  // no alarm left to run, so nothing else would ever finish its message.
+  async watchdog() {
+    const job = await this.load();
+    if (!job) return json({ ok: true, phase: "missing" });
+    if (job.phase !== "running") return json({ ok: true, phase: job.phase });
+    const idle = Date.now() - (job.updated || job.started || 0);
+    if (idle < WATCHDOG_IDLE_MS) return json({ ok: true, waiting: true, idle_ms: idle });
+    return this.fail(job, `no progress for ${Math.round(idle / 1000)}s: the invocation running it died`);
+  }
+}
+
+function progressText(job) {
+  const pct = job.total_parts ? ((job.delivered || 0) / job.total_parts) * 100 : 0;
+  return `${t(job.lang, "downloading", { quality: job.label })}\n${bar(pct)} ${Math.round(pct)}% · ${job.delivered || 0}/${job.total_parts}` +
+    (job.sent_bytes ? " · " + fmtBytes(job.sent_bytes) : "");
+}
+
+function failedText(job) {
+  return t(job.lang, "failed_parts", { done: job.delivered || 0, total: job.total_parts || 0 });
+}
+
+function doneText(job) {
+  const total = (job.parts || []).reduce((a, p) => a + (p.sent || 0), 0);
+  let s = t(job.lang, "done", { quality: job.label, size: fmtBytes(total) });
+  if (job.total_parts > 1) s += " · " + job.total_parts + " parts";
+  if (job.test) s += ` (test run: ${job.total_parts} of ${job.all_parts} parts)`;
+  return s;
+}
+
+async function watchdogSweep(env) {
+  const list = await env.DOWUPL_EDGE.list({ prefix: "live:", limit: 40 });
+  const out = [];
+  for (const k of list.keys) {
+    const id = k.name.slice(5);
+    try {
+      const stub = env.JOB.get(env.JOB.idFromName(id));
+      const r = await stub.fetch("https://job/watchdog", { method: "POST" });
+      out.push({ id, ...(await r.json().catch(() => ({}))) });
+    } catch (e) {
+      out.push({ id, error: String((e && e.message) || e).slice(0, 120) });
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- runner side
@@ -1153,6 +1262,39 @@ async function handleRpc(env, body) {
       return json({ ok: false, error: String(err && err.message || err).slice(0, 300) });
     }
   }
+  if (body.op === "transmux_dump") {
+    // Returns the transmuxed MP4 as the response body: the only way to get a part
+    // back out for ffprobe, since getFile refuses files over 20MB.
+    const tx = new Transmuxer({ remux: true });
+    const pending = [];
+    let initSent = false, initBytes = 0, mediaBytes = 0, tsBytes = 0;
+    tx.on("data", (seg) => {
+      if (seg.initSegment && seg.initSegment.byteLength) {
+        if (!initSent) { pending.push(new Uint8Array(seg.initSegment)); initBytes = seg.initSegment.byteLength; initSent = true; }
+      }
+      if (seg.data && seg.data.byteLength) { pending.push(new Uint8Array(seg.data)); mediaBytes += seg.data.byteLength; }
+    });
+    const out = [];
+    for (const u of body.segs) {
+      const r = await fetch(u, { headers: segHeaders(body.referer) });
+      const buf = new Uint8Array(await r.arrayBuffer());
+      tsBytes += buf.byteLength;
+      tx.push(buf);
+      while (pending.length) out.push(pending.shift());
+    }
+    tx.flush();
+    while (pending.length) out.push(pending.shift());
+    const total = out.reduce((a, c) => a + c.byteLength, 0);
+    const stream = new ReadableStream({
+      start(c) { for (const chunk of out) c.enqueue(chunk); c.close(); },
+    });
+    return new Response(stream, {
+      headers: {
+        "content-type": "video/mp4",
+        "x-ts-bytes": String(tsBytes), "x-mp4-bytes": String(total), "x-init-bytes": String(initBytes),
+      },
+    });
+  }
   if (body.op === "transmux_only") {
     const tx = new Transmuxer({ remux: true });
     let initBytes = 0, mediaBytes = 0, fragments = 0, tsBytes = 0;
@@ -1200,6 +1342,35 @@ async function handleRpc(env, body) {
       out.push(row);
     }
     return json({ ok: true, servers: out });
+  }
+  if (body.op === "regex_url") {
+    try {
+      const r = await fetch(body.url, { headers: { "user-agent": UA, "accept": "text/html,*/*", "referer": body.referer || body.url }, redirect: "follow" });
+      const text = await r.text();
+      const rx = new RegExp(body.pattern, body.flags || "i");
+      const matches = [];
+      const all = body.all ? text.matchAll(new RegExp(body.pattern, (body.flags || "i") + "g")) : [rx.exec(text)].filter(Boolean);
+      for (const hit of all) { matches.push(String(hit[0]).slice(0, body.max_len || 200)); if (matches.length >= (body.max || 5)) break; }
+      return json({ ok: true, status: r.status, bytes: text.length, matches });
+    } catch (e) { return json({ ok: false, error: String((e && e.message) || e).slice(0, 160) }); }
+  }
+  if (body.op === "find_mp4") {
+    // Pull a metadata document and list every media URL in it, so a progressive
+    // MP4 can be told apart from an HLS manifest without guessing.
+    try {
+      const r = await fetch(body.url, { headers: { "user-agent": UA, "accept": "*/*", "referer": body.referer || body.url }, redirect: "follow" });
+      let text = await r.text();
+      text = text.split("\\/").join("/");
+      const urls = new Set();
+      const rx = /https?:[^"'\s]+?\.(?:mp4|m3u8)[^"'\s]*/gi;
+      let m;
+      while ((m = rx.exec(text)) !== null) urls.add(m[0]);
+      const kinds = {};
+      for (const u of urls) { const k = /\.mp4/i.test(u) ? "mp4" : "m3u8"; kinds[k] = (kinds[k] || 0) + 1; }
+      return json({ ok: true, status: r.status, bytes: text.length, kinds, urls: [...urls].slice(0, 40), head: text.slice(0, body.max || 200) });
+    } catch (e) {
+      return json({ ok: false, error: String((e && e.message) || e).slice(0, 160) });
+    }
   }
   if (body.op === "inspect_url") {
     try {
@@ -1331,11 +1502,11 @@ async function handleCallback(env, cq) {
     await tg(env, "editMessageText", { chat_id: chatId, message_id: (cq.message || {}).message_id || null, text: t(code, "lang_set") });
     return { handled: "lang_callback", lang: code };
   }
-  const [kind, jobId, arg, ep, mp] = data.split(":");
+  const [kind, jobId, arg, ep, mp, failp] = data.split(":");
   if (!jobId) return { handled: "bad_callback" };
   const stub = env.JOB.get(env.JOB.idFromName(jobId));
   if (kind === "q") {
-    const res = await stub.fetch("https://job/start", { method: "POST", body: JSON.stringify({ height: Number(arg), episode: ep === undefined || ep === "" ? undefined : Number(ep), max_parts: mp === undefined || mp === "" ? undefined : Number(mp) }) });
+    const res = await stub.fetch("https://job/start", { method: "POST", body: JSON.stringify({ height: Number(arg), episode: ep === undefined || ep === "" ? undefined : Number(ep), max_parts: mp === undefined || mp === "" ? undefined : Number(mp), fail_once_part: failp === undefined || failp === "" ? undefined : Number(failp) }) });
     const out = await res.json().catch(() => ({}));
     return { handled: "quality_chosen", job_id: jobId, extra: out };
   }
@@ -1351,6 +1522,9 @@ async function handleCallback(env, cq) {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(watchdogSweep(env));
+  },
   async fetch(request, env) {
     const url = new URL(request.url);
 

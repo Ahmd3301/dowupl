@@ -231,3 +231,32 @@ directly:
 Synthetic Telegram updates posted at `/tg` with a `chat_id` the bot cannot reach exercise
 the whole webhook -> probe -> tap -> plan -> measure -> upload -> fail/retry path with no
 message anywhere. That is how the 20-part job was proven before the one real upload.
+
+## The free plan, measured twice (2026-12-12)
+
+Both runs are the same episode (Krmzy Arab HD 360p, 872 segments, 342MB), started from
+synthetic Telegram updates, every message deleted afterwards.
+
+| run | parts per alarm | delivered | wall | outcome |
+| --- | --- | --- | --- | --- |
+| batched | 3 | 6 of 19 (113.9MB) | 163s | `Worker exceeded CPU time limit.` |
+| one part per alarm | 1 | 5 of 19 (95.5MB) | 250s (35-38s per part) | `Worker exceeded CPU time limit.` |
+
+`MAX_PARTS_PER_ALARM = 1` makes each alarm do exactly one part and re-arm itself, so no
+invocation ever carries two parts. It changed nothing: the part that dies is the runner
+invocation doing the transmux, and that invocation already handled one part.
+
+The downgrade ladder ran in both cases (46 -> 23 -> 11 -> 8 segments per part, planned
+parts 19 -> 64 -> 86) and the retries died the same way. The last failure was an
+**8-segment (~3MB) part alone in a fresh invocation**, which is the number that settles
+it: the free plan cannot carry the mux.js transmux at any part size, so the free-plan
+path is not a slower version of the design, it is a different product that cannot finish
+an episode. Workers Paid (30s CPU) is the only way to run this engine.
+
+Telegram's answer for the five parts that did arrive: `video`, `video/mp4`, duration 0,
+320x320, `has_thumb false` - the >10MB preview wall described above, at 16-22MB per part.
+
+Analytics caveat: on this plan `workersInvocationsAdaptive` returns no `scriptName`
+attribution for these scripts (they land in `__unknown__`), so a per-script CPU p99 is not
+available; the bucket reported p50 2.3ms and p99 1.108s over the window, which does not
+reconcile with a 10ms per-invocation reading and is reported as observed, not explained.
