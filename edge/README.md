@@ -138,6 +138,31 @@ Worker cannot remux. That is a property of the source, not a bug to fix here.
   (the 20MB bot download cap), so a part cannot be pulled back from the Bot API for
   verification.
 
+## Platform matrix: what the segments actually are (2026-12-12)
+
+Every row was measured from a Worker (`/_selftest` op `inspect_episode`, `inspect_url`,
+`inspect_topcinema`), so "reachable" means reachable from Cloudflare, not from a laptop.
+
+| platform / server | reachable | EXT-X-MAP | segment | first bytes | verdict |
+| --- | --- | --- | --- | --- | --- |
+| Krmzy - Arab HD (`arabhd.onl`, JW) | yes | no | `.ts` | `47400010` | **MPEG-TS**, 872 segments, `video/MP2T` |
+| Krmzy - Turk (`arabveturk.com`, JW) | **no, 403** | - | - | - | blocked at the embed |
+| Krmzy - Dailymotion | master ok, playlist **403** | - | - | - | blocked at the CDN |
+| Krmzy - OK.ru | page ok, no `hlsManifestUrl` | - | - | - | no stream (same as the Python) |
+| Krmzy - Mail.ru | not ported in the Worker | - | - | - | unknown |
+| TopCinema (`topcineema.com`) | site **yes**: watch 200, 5 servers, `Server.php` returns all 5 iframes | - | - | - | media **unreachable**: VideoTube 403, UpDown 403, Doodstream 522, Streamtape 404, Mixdrop 403 |
+| direct `.m3u8` | yes | both kinds exist | - | - | Apple bipbop fMP4 (`ftyp`, `video/mp4`, decodes), unified-streaming + mux = TS (`0x47`), bitmovin = AES-128 (`EXT-X-KEY`, first byte `0x67`) |
+
+End-to-end proof on the one fMP4 source available: Apple's bipbop 540p, init segment plus
+6 fragments concatenated with no remux, **9,034,663 bytes in 1.46s (5.89 MB/s)**, and
+Telegram came back with `video`, **duration 46, 960x540, has_thumb true**.
+
+So: no platform this bot actually serves delivers fMP4. Krmzy is MPEG-TS end to end,
+TopCinema's five embeds are all blocked from Cloudflare, and the only fMP4 streams
+reachable are public test streams. The Workers-only engine therefore cannot replace the
+Actions path for any real platform today; it is only viable for an fMP4 source, which is
+what a remux (ffmpeg in the Action) currently manufactures.
+
 ## What it does not do
 
 Krmzy only (episode and series pages), plus a direct `.m3u8` URL. There is no yt-dlp and
